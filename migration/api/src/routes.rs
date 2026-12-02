@@ -5,14 +5,14 @@ use std::net::SocketAddr;
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     routing::{get, post},
 };
 use di_migration_primitives::{
     JobId, Reason, Status,
     app_api::{
         AcknowledgeMigrationRequest, DEVICE_KEY_THUMBPRINT, InitMigrationRequest,
-        InitMigrationResponse, MigrateResponse, MigrationStatus,
+        InitMigrationResponse, MigrateResponse, MigrationStatus, VersionResponse,
     },
     host_api::JobRequest,
 };
@@ -41,6 +41,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
+        .route("/v1/version", get(version))
         .route("/v1/init-migration", post(init_migration))
         .route("/v1/migrations/{sub}", post(migrate).get(migration_status))
         .route("/v1/migrations/{sub}/ack", post(acknowledge))
@@ -83,6 +84,23 @@ async fn ready(State(state): State<AppState>) -> StatusCode {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     }
+}
+
+async fn version(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl axum::response::IntoResponse, ApiError> {
+    attested_key_thumbprint(&headers).ok_or_else(ApiError::invalid_device_key)?;
+    let biometric_engine_version = state
+        .biometric_engine_version
+        .ok_or_else(ApiError::biometric_engine_version_unavailable)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(VersionResponse {
+            api_version: env!("CARGO_PKG_VERSION").to_owned(),
+            biometric_engine_version,
+        }),
+    ))
 }
 
 /// Verifies ownership, admits and places the job, and returns where to seal and upload the PCP.
@@ -337,6 +355,8 @@ async fn migration_status(
         signup_id: job.signup_id,
         status: job.status,
         reason: job.reason,
+        retry_policy: (job.status == Status::Failed)
+            .then(|| job.reason.unwrap_or(Reason::Unknown).retry_policy()),
         deadline: job.deadline,
         download_url: None,
         download_expires_at: None,
@@ -351,6 +371,7 @@ async fn migration_status(
         Status::Migrating if job.deadline.is_some_and(|deadline| now > deadline) => {
             status.status = Status::Failed;
             status.reason = Some(Reason::Timeout);
+            status.retry_policy = Some(Reason::Timeout.retry_policy());
             counter!("migration.status", "outcome" => "timeout").increment(1);
             tracing::warn!(%sub, job_id = %job.job_id, status = %job.status.as_str(), "migration timed out");
         }

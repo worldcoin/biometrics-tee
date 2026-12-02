@@ -2,13 +2,22 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{EnclaveId, JobId, Reason, Status};
+use crate::{EnclaveId, JobId, Reason, RetryPolicy, Status};
 
 pub use crate::host_api::{ErrorBody, ErrorEnvelope};
 
 /// The caller's attested key thumbprint, set by the auth proxy in front of the API once it has
 /// verified the device.
 pub const DEVICE_KEY_THUMBPRINT: &str = "x-attested-key-thumbprint";
+
+/// `200` body of `GET /v1/version`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionResponse {
+    /// The package version of the running migration API.
+    pub api_version: String,
+    /// The configured version identifier of the deployed biometric engine.
+    pub biometric_engine_version: String,
+}
 
 /// `POST /v1/init-migration`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +87,9 @@ pub struct MigrationStatus {
         deserialize_with = "deserialize_reason"
     )]
     pub reason: Option<Reason>,
+    /// What to do after a job fails. Absent for other statuses and on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_policy: Option<RetryPolicy>,
     /// Unix seconds the job must finish by, once migrate was called.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<u64>,
@@ -119,6 +131,8 @@ pub struct AcknowledgeMigrationRequest {
 pub mod codes {
     /// The attested key thumbprint header is missing or invalid.
     pub const INVALID_DEVICE_KEY: &str = "invalid_device_key";
+    /// The API has no configured biometric engine version.
+    pub const BIOMETRIC_ENGINE_VERSION_UNAVAILABLE: &str = "biometric_engine_version_unavailable";
     /// The device public key is not standard Base64 encoding of 32 bytes.
     pub const INVALID_DEVICE_PUBLIC_KEY: &str = "invalid_device_public_key";
     /// No host has room; retry after `Retry-After`.
@@ -142,7 +156,7 @@ mod tests {
     use serde_json::json;
 
     use super::MigrationStatus;
-    use crate::Reason;
+    use crate::{Reason, RetryPolicy};
 
     #[test]
     fn known_status_reasons_round_trip() {
@@ -152,6 +166,7 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(status.reason, Some(reason));
+            assert_eq!(status.retry_policy, None);
             assert_eq!(
                 serde_json::to_value(status).unwrap()["reason"],
                 reason.as_str()
@@ -163,10 +178,12 @@ mod tests {
     fn future_status_reasons_fall_back_to_unknown() {
         let status: MigrationStatus = serde_json::from_value(json!({
             "status": "failed", "reason": "future_backend_reason", "deadline": 123,
+            "retry_policy": "future_retry_policy",
         }))
         .unwrap();
         assert_eq!(status.reason, Some(Reason::Unknown));
         assert!(!status.reason.unwrap().is_retriable());
+        assert_eq!(status.retry_policy, Some(RetryPolicy::NonRetryable));
         assert_eq!(status.deadline, Some(123));
         // Storage parsing remains strict.
         assert!("future_backend_reason".parse::<Reason>().is_err());

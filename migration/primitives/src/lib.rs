@@ -16,4 +16,4 @@ pub mod job;
 
 pub use app_api::MigrationStatus;
 pub use enclave::EnclaveId;
-pub use job::{JobId, Reason, Status};
+pub use job::{JobId, Reason, RetryPolicy, Status};

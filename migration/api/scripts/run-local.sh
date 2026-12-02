@@ -14,6 +14,7 @@ export HTTP_ADDR=127.0.0.1:8080
 export INTERNAL_HTTP_ADDR=127.0.0.1:8082
 export DYNAMODB_TABLE_NAME=di-migration
 export PCP_BUCKET=di-migration-pcp
+export BIOMETRIC_ENGINE_VERSION="${BIOMETRIC_ENGINE_VERSION:-local-dev}"
 # A locally running di-migration-host on its default port.
 export HOST_SERVICE="${HOST_SERVICE:-localhost}"
 export HOST_PORT="${HOST_PORT:-8000}"
