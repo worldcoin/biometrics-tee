@@ -210,6 +210,8 @@ jobs:
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
       - name: Build EIF and measurements
+        env:
+          NIX_CONFIG: fallback = true
         run: scripts/build-enclaves.sh --workload ${{ matrix.workload }} target/eif
 
       - name: Docker meta
