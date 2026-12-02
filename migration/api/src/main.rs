@@ -53,6 +53,7 @@ struct AppState {
     jobs: JobTable,
     bucket: PcpBucket,
     pcr_registry: Option<PcrRegistry>,
+    biometric_engine_version: Option<String>,
     /// How long presigned upload URLs stay valid.
     presigned_url_ttl: Duration,
     /// How long after init migrate is accepted.
@@ -111,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
         jobs,
         bucket,
         pcr_registry,
+        biometric_engine_version: config.biometric_engine_version,
         presigned_url_ttl: config.presigned_url_ttl,
         upload_window: Duration::from_secs(config.upload_window_secs),
         job_deadline: Duration::from_secs(config.job_deadline_secs),
@@ -391,6 +393,7 @@ mod tests {
             jobs: job_table("http://127.0.0.1:9"),
             bucket: unavailable_bucket(),
             pcr_registry: None,
+            biometric_engine_version: None,
             presigned_url_ttl: Duration::from_secs(300),
             upload_window: Duration::from_secs(420),
             job_deadline: Duration::from_secs(600),
@@ -580,6 +583,60 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(error_code(response).await, "invalid_device_key");
         }
+    }
+
+    #[tokio::test]
+    async fn both_versions_require_an_attested_device_key() {
+        let router = routes::router(AppState {
+            biometric_engine_version: Some("engine-v2.20.0".to_owned()),
+            ..unavailable_state()
+        });
+        for key in [None, Some(" "), Some("device-key")] {
+            let mut request = Request::builder().uri("/v1/version");
+            if let Some(key) = key {
+                request = request.header(DEVICE_KEY_THUMBPRINT, key);
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+
+            if key == Some("device-key") {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                assert_eq!(
+                    json(response).await,
+                    serde_json::json!({
+                        "api_version": env!("CARGO_PKG_VERSION"),
+                        "biometric_engine_version": "engine-v2.20.0",
+                    })
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(error_code(response).await, "invalid_device_key");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unconfigured_biometric_engine_version_is_unavailable() {
+        let response = routes::router(unavailable_state())
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/version")
+                    .header(DEVICE_KEY_THUMBPRINT, "device-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error_code(response).await,
+            "biometric_engine_version_unavailable"
+        );
     }
 
     /// Hosts at the admission threshold take no jobs; the app backs off for a jittered while.
@@ -1484,7 +1541,10 @@ mod tests {
                 .unwrap();
 
             assert_eq!(response.status(), StatusCode::CONFLICT, "{reason}");
-            assert_eq!(error_code(response).await, reason);
+            let body = json(response).await;
+            assert_eq!(body["error"]["code"], reason);
+            assert_eq!(body["allowRetry"], false);
+            assert!(body.get("retry_policy").is_none());
             let table = table.lock().unwrap();
             assert_eq!(table.writes.len(), 2, "claim, then fail_dispatch");
             let failed = &table.writes[1]["TransactItems"];
@@ -1514,7 +1574,10 @@ mod tests {
                     now(),
                     &[("deadline", serde_json::json!({"N": past.to_string()}))],
                 ),
-                serde_json::json!({"status": "failed", "reason": "timeout", "deadline": past}),
+                serde_json::json!({
+                    "status": "failed", "reason": "timeout", "deadline": past,
+                    "retry_policy": "retryable",
+                }),
             ),
             (
                 job_row(
@@ -1522,7 +1585,27 @@ mod tests {
                     now(),
                     &[("reason", serde_json::json!({"S": "host_busy"}))],
                 ),
-                serde_json::json!({"status": "failed", "reason": "host_busy"}),
+                serde_json::json!({
+                    "status": "failed", "reason": "host_busy", "retry_policy": "retryable",
+                }),
+            ),
+            (
+                job_row(
+                    "failed",
+                    now(),
+                    &[(
+                        "reason",
+                        serde_json::json!({"S": "biometric_quality_rejected"}),
+                    )],
+                ),
+                serde_json::json!({
+                    "status": "failed", "reason": "biometric_quality_rejected",
+                    "retry_policy": "retry_on_version_update",
+                }),
+            ),
+            (
+                job_row("failed", now(), &[]),
+                serde_json::json!({"status": "failed", "retry_policy": "non_retryable"}),
             ),
         ];
 
@@ -1732,7 +1815,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_client_receives_the_stored_source_iris_failure_reason() {
+    async fn the_client_receives_the_stored_source_iris_failure_reason_and_policy() {
         let row = job_row(
             "failed",
             now(),
@@ -1762,6 +1845,10 @@ mod tests {
         assert_eq!(
             status.reason,
             Some(di_migration_primitives::Reason::InvalidSourceIrisData)
+        );
+        assert_eq!(
+            status.retry_policy,
+            Some(di_migration_primitives::RetryPolicy::NonRetryable)
         );
     }
 

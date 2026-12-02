@@ -89,6 +89,16 @@ impl ApiError {
         )
     }
 
+    pub fn biometric_engine_version_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            codes::BIOMETRIC_ENGINE_VERSION_UNAVAILABLE,
+            "The biometric engine version is unavailable",
+            false,
+        )
+        .with_detail("BIOMETRIC_ENGINE_VERSION is not configured")
+    }
+
     /// No host has room; an expected limit, so not a 5xx.
     pub const fn at_capacity(retry_after_secs: u64) -> Self {
         let mut error = Self::new(
@@ -161,7 +171,7 @@ impl ApiError {
         )
     }
 
-    /// The job failed, e.g. its host could not take it; the app must init again.
+    /// Reports a terminal job failure.
     pub const fn failed(reason: Reason) -> Self {
         Self::new(
             StatusCode::CONFLICT,

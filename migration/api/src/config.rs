@@ -19,6 +19,9 @@ pub struct Config {
     pub dynamodb_table_name: String,
     #[arg(long, env = "PCP_BUCKET")]
     pub pcp_bucket: String,
+    /// Version of the biometric engine deployed for migration.
+    #[arg(long, env = "BIOMETRIC_ENGINE_VERSION")]
+    pub biometric_engine_version: Option<String>,
     /// Private S3 bucket serving the current approved PCR registry.
     #[arg(long, env = "PCR_REGISTRY_BUCKET")]
     pub pcr_registry_bucket: Option<String>,

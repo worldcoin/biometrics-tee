@@ -173,14 +173,31 @@ pub enum Reason {
     Timeout,
 }
 
+/// What the app should do after a migration job fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryPolicy {
+    /// Initialize a new job and seal the PCP again, using bounded retries and backoff.
+    Retryable,
+    /// Start a new job after the deployed biometric engine is updated.
+    RetryOnVersionUpdate,
+    /// Investigate or correct the failure before attempting another migration.
+    #[serde(other)]
+    NonRetryable,
+}
+
 impl Reason {
-    /// Whether a new migration attempt may succeed without changing the input.
-    ///
-    /// A failed job is terminal: retry by initializing a new migration and sealing
-    /// the PCP again. Input, configuration and unknown failures require investigation
-    /// or correction before retrying. Callers should bound retries and use backoff.
+    /// Whether a new migration attempt may succeed with the current input and engine version.
     #[must_use]
     pub const fn is_retriable(self) -> bool {
+        matches!(self.retry_policy(), RetryPolicy::Retryable)
+    }
+
+    /// What to do after a job fails for this reason.
+    ///
+    /// A failed job is terminal. Any retry starts a new job.
+    #[must_use]
+    pub const fn retry_policy(self) -> RetryPolicy {
         match self {
             Self::HostBusy
             | Self::EnclaveChanged
@@ -195,7 +212,10 @@ impl Reason {
             | Self::AttestationFailed
             | Self::ChannelKeyGenerationFailed
             | Self::S3Error
-            | Self::Timeout => true,
+            | Self::Timeout => RetryPolicy::Retryable,
+            Self::BiometricQualityRejected | Self::BiometricSpoofDetected => {
+                RetryPolicy::RetryOnVersionUpdate
+            }
             Self::InvalidDebugReport
             | Self::InvalidInput
             | Self::InvalidPcp
@@ -206,8 +226,6 @@ impl Reason {
             | Self::ManifestSignerUnavailable
             | Self::BiometricInvalidRequest
             | Self::BiometricInvalidImage
-            | Self::BiometricQualityRejected
-            | Self::BiometricSpoofDetected
             | Self::IncompleteBiometricPipelineResult
             | Self::PcpKeyDecryptionFailed
             | Self::CredentialSubMismatch
@@ -217,7 +235,7 @@ impl Reason {
             | Self::CredentialClaimsMismatch
             | Self::CredentialExpired
             | Self::CredentialSchemaMismatch
-            | Self::InvalidDevicePublicKeyEncoding => false,
+            | Self::InvalidDevicePublicKeyEncoding => RetryPolicy::NonRetryable,
         }
     }
 
@@ -336,7 +354,7 @@ impl FromStr for Reason {
 
 #[cfg(test)]
 mod tests {
-    use super::{JobId, Reason, Status};
+    use super::{JobId, Reason, RetryPolicy, Status};
 
     const ID: &str = "3f0c5e2a-8a51-4c47-9d8e-0b9f3c1d2e4a";
 
@@ -396,6 +414,17 @@ mod tests {
     }
 
     #[test]
+    fn biometric_quality_and_spoof_rejections_require_an_engine_update() {
+        for reason in [
+            Reason::BiometricQualityRejected,
+            Reason::BiometricSpoofDetected,
+        ] {
+            assert_eq!(reason.retry_policy(), RetryPolicy::RetryOnVersionUpdate);
+            assert!(!reason.is_retriable());
+        }
+    }
+
+    #[test]
     fn input_configuration_and_unknown_failures_do_not_allow_retry() {
         for reason in [
             Reason::InvalidInput,
@@ -407,12 +436,11 @@ mod tests {
             Reason::CredentialClaimsMismatch,
             Reason::CredentialExpired,
             Reason::CredentialSchemaMismatch,
-            Reason::BiometricQualityRejected,
-            Reason::BiometricSpoofDetected,
             Reason::ManifestSignerUnavailable,
             Reason::InvalidSystemTime,
             Reason::Unknown,
         ] {
+            assert_eq!(reason.retry_policy(), RetryPolicy::NonRetryable);
             assert!(!reason.is_retriable(), "{reason:?}");
         }
     }

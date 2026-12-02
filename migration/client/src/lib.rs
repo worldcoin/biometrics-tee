@@ -15,7 +15,7 @@ use attested_request::{
 };
 use di_migration_primitives::app_api::{
     AcknowledgeMigrationRequest, DEVICE_KEY_THUMBPRINT, ErrorEnvelope, InitMigrationRequest,
-    InitMigrationResponse, MigrateResponse, MigrationStatus,
+    InitMigrationResponse, MigrateResponse, MigrationStatus, VersionResponse,
 };
 use orb_pcp_defs::prost::Message;
 use reqwest::{
@@ -30,6 +30,7 @@ mod error;
 
 pub use error::ClientError;
 
+const VERSION_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Decodes the binary `migration.pb` contents extracted from a PCP.
@@ -83,8 +84,9 @@ impl MigrationApiClient {
     /// Uses the supplied HTTP client for API requests and artifact transfers.
     ///
     /// Configure connection and request timeouts on `http` before passing it here.
-    /// PCP and debug report downloads override the request timeout to five minutes,
-    /// including body transfer; the supplied connection timeout still applies.
+    /// The version lookup overrides the request timeout to ten seconds. PCP and debug report
+    /// downloads use five minutes. These timeouts include body transfer; the supplied connection
+    /// timeout still applies.
     pub fn with_http_client(base_url: &Url, http: reqwest::Client) -> Result<Self, ClientError> {
         if base_url.cannot_be_a_base() {
             return Err(ClientError::InvalidBaseUrl {
@@ -109,6 +111,32 @@ impl MigrationApiClient {
             http: self.http.clone(),
             base_url: self.base_url.clone(),
         }
+    }
+
+    /// Returns the migration API and configured biometric engine versions using an attested GET.
+    pub async fn version<S>(
+        &self,
+        integrity_token: &str,
+        signer: &Arc<S>,
+    ) -> Result<VersionResponse, ClientError>
+    where
+        S: Signer + Send + Sync + 'static,
+        S::Error: std::error::Error + Send + Sync + 'static,
+    {
+        let mut request = self
+            .http
+            .get(self.url(&["v1", "version"]))
+            .timeout(VERSION_REQUEST_TIMEOUT);
+        if let Some(attested_key_thumbprint) = &self.attested_key_thumbprint {
+            request = request.header(DEVICE_KEY_THUMBPRINT, attested_key_thumbprint);
+        }
+        let signed = sign(request, integrity_token, Arc::clone(signer)).await?;
+        let response = self
+            .http
+            .execute(signed)
+            .await
+            .map_err(ClientError::Transport)?;
+        decode(response).await
     }
 
     /// Starts a migration for `sub` with a standard-base64 ownership `proof` and the
@@ -538,7 +566,11 @@ mod tests {
         sign::Signer,
         test_util::{SoftwareSigner, TestClaims, TestClient, TestIssuer, test_key},
     };
-    use axum::{Json, Router, http::StatusCode, routing::post};
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        routing::{get, post},
+    };
 
     use super::{ClientError, Migration, MigrationApiClient, parse_migration_pb, sign};
     use orb_pcp_defs::prost::Message;
@@ -675,6 +707,46 @@ mod tests {
         });
 
         (url, server)
+    }
+
+    #[tokio::test]
+    async fn version_signs_the_get_request_and_decodes_both_versions() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: reqwest::Url = format!("http://{}/migration/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let mut test_client = TestClient::new(Platform::Android, url.authority());
+        test_client.now = std::time::SystemTime::now();
+        let verifier = test_client.verifier().scheme(url.scheme()).build().unwrap();
+        let router = Router::new().route(
+            "/migration/v1/version",
+            get(move |request: axum::extract::Request| {
+                let verifier = verifier.clone();
+                async move {
+                    let (parts, _) = request.into_parts();
+                    verifier.verify(&parts, &[]).await.unwrap();
+                    Json(serde_json::json!({
+                        "api_version": "0.2.0-test",
+                        "biometric_engine_version": "engine-v2.20.0",
+                    }))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let token = test_client.token();
+        let signer = Arc::new(test_client.signer);
+        let version = MigrationApiClient::with_http_client(&url, reqwest::Client::new())
+            .unwrap()
+            .version(&token, &signer)
+            .await
+            .unwrap();
+
+        assert_eq!(version.api_version, "0.2.0-test");
+        assert_eq!(version.biometric_engine_version, "engine-v2.20.0");
+        server.abort();
     }
 
     #[tokio::test]

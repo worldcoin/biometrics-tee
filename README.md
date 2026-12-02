@@ -10,6 +10,24 @@ The verification service must support its request body: UUID `challenge_id`,
 `PROOF_VERIFY_TIMEOUT_SECS` must be positive and bounds verification HTTP requests.
 The shared JWT provider bounds KMS signing to ten seconds, including SDK retries.
 
+Set `BIOMETRIC_ENGINE_VERSION` on the migration API to the version identifier of the
+deployed biometric engine. Signed requests to `GET /v1/version` return
+`api_version` from the running API's Cargo package version and
+`biometric_engine_version` from that environment variable. The Rust client method
+`MigrationApiClient::version` signs the request with the integrity token and
+device key. Route this endpoint through the same attestation gateway policy as
+the other migration routes, which verifies the signature and sets
+`X-Attested-Key-Thumbprint`. If `BIOMETRIC_ENGINE_VERSION` is unset, the endpoint
+returns 503.
+
+When a job is `failed`, `GET /v1/migrations/{sub}` includes a `retry_policy`.
+
+- `retryable` allows a fresh migration attempt with bounded retries and backoff.
+- `non_retryable` requires investigation or correction before another attempt.
+- `retry_on_version_update` applies to biometric quality and spoof rejections.
+  Start a fresh attempt after the biometric engine is updated. Its configured
+  version is available from `GET /v1/version`.
+
 After saving the migrated PCP, call the signed `POST /v1/migrations/{sub}/ack`
 endpoint with JSON `{"job_id": "<job ID>"}` from the status response
 (Rust client: `MigrationApiClient::acknowledge`). It requires the device
