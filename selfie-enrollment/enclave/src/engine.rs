@@ -97,16 +97,16 @@ pub fn decode_result(
 
 #[cfg(target_os = "linux")]
 pub struct SandboxEngine {
-    worker: std::sync::Mutex<tabernaculum::Worker>,
+    worker: tokio::sync::Mutex<tabernaculum::DirectWorker>,
     /// Only read and written while holding `worker`.
     next_id: std::sync::atomic::AtomicU64,
 }
 #[cfg(target_os = "linux")]
 impl SandboxEngine {
     #[must_use]
-    pub fn new(worker: tabernaculum::Worker) -> Self {
+    pub fn new(worker: tabernaculum::DirectWorker) -> Self {
         Self {
-            worker: std::sync::Mutex::new(worker),
+            worker: tokio::sync::Mutex::new(worker),
             next_id: std::sync::atomic::AtomicU64::new(1),
         }
     }
@@ -115,11 +115,9 @@ impl SandboxEngine {
 impl Engine for SandboxEngine {
     fn extract(&self, image: &FaceImage) -> Result<Result<FaceEmbedding, Failure>, Error> {
         use std::sync::atomic::Ordering;
-        // A poisoned lock means a request panicked mid-exchange; the worker state is unknown.
-        let mut worker = self
-            .worker
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner().fail());
+        // Runs on a blocking thread, so it may wait on the async worker.
+        let runtime = tokio::runtime::Handle::current();
+        let mut worker = self.worker.blocking_lock();
         let id = self.next_id.load(Ordering::Relaxed);
         let next_id = id
             .checked_add(1)
@@ -130,7 +128,7 @@ impl Engine for SandboxEngine {
             Ok(encoded) => encoded,
             Err(reason) => return Ok(Err(reason)),
         };
-        let response = match worker.exchange(&encoded) {
+        let response = match runtime.block_on(worker.exchange(encoded.to_vec())) {
             Ok(response) => zeroize::Zeroizing::new(response),
             // Nothing was sent, so the worker stays trusted and the request alone fails.
             Err(tabernaculum::ConnectionError::InvalidRequest) => {

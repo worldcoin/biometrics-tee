@@ -4,7 +4,7 @@
 # the digest covers the artifact whose PCRs clients attest. Context is build-enclaves.sh's output
 # dir, so EIF_FILE is a bare filename:
 #   docker build -f scripts/Dockerfile.provisioner --build-arg EIF_FILE=di-<workload>-enclave.eif target/eif
-FROM ghcr.io/worldcoin/tabernaculum-provisioner:v0.4.0@sha256:ad782f4ee746e9bbdf40876972fab365529676ae13f22bd7c3593532cff244c1
+FROM ghcr.io/worldcoin/tabernaculum-provisioner:v0.5.1@sha256:53c96a23de60db3de6940336ab4724b0b357b25c9b012d2d3ec8312a17bfe4ad
 
 ARG EIF_FILE
 COPY ${EIF_FILE} /home/enclave.eif

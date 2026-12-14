@@ -17,7 +17,14 @@ pub struct StartupConfig {
     pub pcp_kms_signing_key_arn: String,
     /// Credential issuer selected by the deployment.
     pub issuer_pubkey: EdDSAPublicKey,
+    /// Sandboxed workers kept running; each serves one migration, then is replaced.
+    pub pool_size: usize,
 }
+
+/// Keeps a ready worker while another serves a request.
+const DEFAULT_POOL_SIZE: usize = 2;
+/// tabernaculum's `MAX_POOL_SIZE`; the pool rejects larger sizes at start too.
+const MAX_POOL_SIZE: usize = 64;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
@@ -26,13 +33,17 @@ struct ConfigInput {
     pcp_kms_signing_key_arn: String,
     issuer_pubkey_x: String,
     issuer_pubkey_y: String,
+    #[serde(default)]
+    pool_size: Option<usize>,
 }
 
 impl StartupConfig {
-    /// Parses the four required settings without changing the process environment.
+    /// Parses the four required settings and the optional pool size without changing the
+    /// process environment.
     ///
     /// # Errors
-    /// Rejects missing or unknown fields, mutable KMS aliases and invalid issuer keys.
+    /// Rejects missing or unknown fields, mutable KMS aliases, invalid issuer keys and pool
+    /// sizes outside `2..=64`.
     pub fn from_value(value: Value) -> anyhow::Result<Self> {
         let input: ConfigInput =
             serde_json::from_value(value).context("invalid migration startup configuration")?;
@@ -50,10 +61,17 @@ impl StartupConfig {
             "issuer public key must be a nonidentity BabyJubJub subgroup point"
         );
 
+        let pool_size = input.pool_size.unwrap_or(DEFAULT_POOL_SIZE);
+        ensure!(
+            (DEFAULT_POOL_SIZE..=MAX_POOL_SIZE).contains(&pool_size),
+            "POOL_SIZE must be between {DEFAULT_POOL_SIZE} and {MAX_POOL_SIZE}"
+        );
+
         Ok(Self {
             pcp_kms_key_arn: input.pcp_kms_key_arn,
             pcp_kms_signing_key_arn: input.pcp_kms_signing_key_arn,
             issuer_pubkey: EdDSAPublicKey { pk: point },
+            pool_size,
         })
     }
 }
@@ -136,6 +154,21 @@ mod tests {
         unknown["RUST_LOG"] = json!("debug");
         assert!(StartupConfig::from_value(unknown).is_err());
         assert!(StartupConfig::from_value(Value::Null).is_err());
+    }
+
+    #[test]
+    fn pool_size_defaults_to_two_and_stays_in_range() {
+        assert_eq!(StartupConfig::from_value(config()).unwrap().pool_size, 2);
+        for size in [2, 64] {
+            let mut input = config();
+            input["POOL_SIZE"] = json!(size);
+            assert_eq!(StartupConfig::from_value(input).unwrap().pool_size, size);
+        }
+        for size in [json!(0), json!(1), json!(65), json!(-1), json!("2")] {
+            let mut input = config();
+            input["POOL_SIZE"] = size.clone();
+            assert!(StartupConfig::from_value(input).is_err(), "{size}");
+        }
     }
 
     #[test]

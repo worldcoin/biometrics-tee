@@ -15,11 +15,12 @@ use std::{
     time::Duration,
 };
 use tabernaculum::{
-    ConnectionConfig, ConnectionError, Limits, Policy, SandboxConfig, Worker, WorkerOutput,
+    ConnectionConfig, ConnectionError, DirectWorker, Limits, SandboxConfig, SeccompPolicy,
+    WorkerOutput,
     bundle::{BootstrapConfig, enclave},
 };
 /// The reviewed default seccomp policy, unchanged.
-static POLICY: LazyLock<Policy> = LazyLock::new(Policy::default_worker);
+static POLICY: LazyLock<SeccompPolicy> = LazyLock::new(SeccompPolicy::default_worker);
 pub fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -32,7 +33,7 @@ pub fn run() -> anyhow::Result<()> {
     let enrollment_keys = enrollment_config::from_env()
         .context("failed to read measured enrollment configuration")?;
     tracing::info!(worker_sha384 = %runtime.sha384, "worker executable provisioned");
-    let (worker, ready) = Worker::spawn(
+    let worker = DirectWorker::start(
         &runtime.binary,
         SandboxConfig {
             root: runtime.root.path(),
@@ -48,16 +49,17 @@ pub fn run() -> anyhow::Result<()> {
         },
         worker_failed,
     )?;
-    anyhow::ensure!(
-        biometric_engines_protocol::protobuf::decode_ready(&ready),
-        "unsupported worker protocol"
-    );
-    worker.check_alive();
     let worker_sha384 = runtime.sha384.clone();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {
+            let (mut worker, ready) = worker.ready().await?;
+            anyhow::ensure!(
+                biometric_engines_protocol::protobuf::decode_ready(&ready),
+                "unsupported worker protocol"
+            );
+            worker.check_alive();
             attestation::connect().await?;
             let attestor = Arc::new(NsmAttestor);
             let state = State::new(attestor.clone(), Box::new(SandboxEngine::new(worker)))?;

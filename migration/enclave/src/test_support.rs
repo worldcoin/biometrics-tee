@@ -70,11 +70,8 @@ impl Attestor for FailsAfterSuccessesAttestor {
     }
 }
 
-/// Counts liveness checks instead of supervising a process.
-#[derive(Default)]
-pub struct FakeWorker {
-    pub checks: Arc<AtomicUsize>,
-}
+/// Fails the test if a migration reaches the worker.
+pub struct FakeWorker;
 
 impl Worker for FakeWorker {
     fn migrate(
@@ -82,10 +79,6 @@ impl Worker for FakeWorker {
         _inputs: di_migration_pcp::PipelineInputs<'_>,
     ) -> Result<crate::worker::MigrationOutput, di_worker_protocol::migration::Failure> {
         panic!("test did not configure a biometric migration result")
-    }
-
-    fn check_alive(&self) {
-        self.checks.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -100,18 +93,7 @@ pub fn state_with_issuer_pubkey(issuer_pubkey: EdDSAPublicKey) -> crate::state::
         Arc::new(CountingAttestor::default()),
         issuer_pubkey,
         test_key_wrapper(),
-        Box::new(FakeWorker::default()),
-    )
-    .expect("should generate a key")
-}
-
-/// Boot state supervising `worker`.
-pub fn state_with_worker(worker: FakeWorker) -> crate::state::EnclaveState {
-    crate::state::EnclaveState::generate(
-        Arc::new(CountingAttestor::default()),
-        EdDSAPrivateKey::from_bytes([7u8; 32]).public(),
-        test_key_wrapper(),
-        Box::new(worker),
+        Box::new(FakeWorker),
     )
     .expect("should generate a key")
 }

@@ -25,7 +25,7 @@ impl EnclaveState {
 }
 
 #[cfg(target_os = "linux")]
-impl Worker for std::sync::Mutex<tabernaculum::Worker> {
+impl Worker for tokio::sync::Mutex<tabernaculum::DirectWorker> {
     fn check_alive(&self) {
         tabernaculum::check_alive_if_idle(self);
     }

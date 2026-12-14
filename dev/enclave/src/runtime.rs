@@ -2,14 +2,15 @@
 
 use std::{
     path::Path,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock},
 };
 
 use anyhow::{Context, bail};
 use di_dev_enclave::{server, state::EnclaveState};
 use di_dev_enclave_primitives::PONTIFEX_PORT;
 use tabernaculum::{
-    ConnectionConfig, ConnectionError, Limits, Policy, SandboxConfig, Worker, WorkerOutput,
+    ConnectionConfig, ConnectionError, DirectWorker, Limits, SandboxConfig, SeccompPolicy,
+    WorkerOutput,
     bundle::{
         BootstrapConfig,
         enclave::{self, Bootstrap},
@@ -18,7 +19,7 @@ use tabernaculum::{
 use tracing_subscriber::EnvFilter;
 
 /// The reviewed default seccomp policy, unchanged.
-static POLICY: LazyLock<Policy> = LazyLock::new(Policy::default_worker);
+static POLICY: LazyLock<SeccompPolicy> = LazyLock::new(SeccompPolicy::default_worker);
 
 /// Receives and launches the worker while the process is single-threaded, then serves.
 pub(super) fn run() -> anyhow::Result<()> {
@@ -33,7 +34,7 @@ pub(super) fn run() -> anyhow::Result<()> {
         .context("worker bundle provisioning failed")?;
     let runtime = boot.runtime();
     tracing::info!(worker_sha384 = %runtime.sha384, "worker executable provisioned");
-    let (worker, ready) = Worker::spawn(
+    let worker = DirectWorker::start(
         &runtime.binary,
         SandboxConfig {
             root: runtime.root.path(),
@@ -45,16 +46,22 @@ pub(super) fn run() -> anyhow::Result<()> {
         worker_failed,
     )
     .context("sandboxed worker launch failed")?;
-    if !di_worker_protocol::protobuf::decode_ready(&ready) {
-        bail!("worker announced an unsupported protocol version");
-    }
-    worker.check_alive();
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("failed to start enclave executor")?
-        .block_on(serve(boot, worker))
+        .block_on(async {
+            let (mut worker, ready) = worker
+                .ready()
+                .await
+                .context("sandboxed worker did not become ready")?;
+            if !di_worker_protocol::protobuf::decode_ready(&ready) {
+                bail!("worker announced an unsupported protocol version");
+            }
+            worker.check_alive();
+            serve(boot, worker).await
+        })
 }
 
 /// A dead worker cannot be replaced within a boot; init tears the enclave down on exit.
@@ -64,8 +71,8 @@ fn worker_failed(error: ConnectionError) -> ! {
 }
 
 /// Acknowledges the bundle once the worker is ready, then accepts host requests.
-async fn serve(boot: Bootstrap, worker: Worker) -> anyhow::Result<()> {
-    let state = Arc::new(EnclaveState::new(Box::new(Mutex::new(worker))));
+async fn serve(boot: Bootstrap, worker: DirectWorker) -> anyhow::Result<()> {
+    let state = Arc::new(EnclaveState::new(Box::new(tokio::sync::Mutex::new(worker))));
     state.check_worker();
     // The verified runtime root must outlive the worker, which the server owns.
     let _runtime = boot
