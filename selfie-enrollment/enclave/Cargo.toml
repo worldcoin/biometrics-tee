@@ -28,7 +28,8 @@ zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pontifex = { workspace = true, features = ["server"] }
-tabernaculum.workspace = true
+# Kept on the direct-worker API until this enclave moves to a OneShotPool.
+tabernaculum = { git = "https://github.com/worldcoin/tabernaculum", tag = "v0.4.0" }
 
 [dev-dependencies]
 pontifex = { workspace = true, features = ["attestation"] }

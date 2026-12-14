@@ -2299,7 +2299,7 @@ dependencies = [
  "di-dev-enclave-primitives",
  "di-worker-protocol",
  "pontifex",
- "tabernaculum",
+ "tabernaculum 0.3.0",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2385,7 +2385,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tabernaculum",
+ "tabernaculum 0.5.1",
  "taceo-ark-babyjubjub",
  "tar",
  "thiserror 2.0.20",
@@ -5699,7 +5699,7 @@ dependencies = [
  "selfie-enrollment-enclave-types",
  "selfie-enrollment-identity",
  "selfie-enrollment-sealed-types",
- "tabernaculum",
+ "tabernaculum 0.3.0",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -6425,15 +6425,42 @@ dependencies = [
 
 [[package]]
 name = "tabernaculum"
+version = "0.3.0"
+source = "git+https://github.com/worldcoin/tabernaculum?tag=v0.4.0#66ede1c016e016eb4ba8126575c7f91385159a34"
+dependencies = [
+ "libc",
+ "minijail",
+ "tabernaculum-bundle 0.3.0",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
+name = "tabernaculum"
 version = "0.5.1"
 source = "git+https://github.com/worldcoin/tabernaculum?tag=v0.5.1#aa40f43d1abc87384662f8ad26998c71c88e1029"
 dependencies = [
  "libc",
  "minijail",
- "tabernaculum-bundle",
+ "tabernaculum-bundle 0.5.1",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "tabernaculum-bundle"
+version = "0.3.0"
+source = "git+https://github.com/worldcoin/tabernaculum?tag=v0.4.0#66ede1c016e016eb4ba8126575c7f91385159a34"
+dependencies = [
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.20",
+ "vsock",
 ]
 
 [[package]]

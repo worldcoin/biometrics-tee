@@ -97,16 +97,16 @@ pub fn decode_result(
 
 #[cfg(target_os = "linux")]
 pub struct SandboxEngine {
-    worker: tokio::sync::Mutex<tabernaculum::DirectWorker>,
+    worker: std::sync::Mutex<tabernaculum::Worker>,
     /// Only read and written while holding `worker`.
     next_id: std::sync::atomic::AtomicU64,
 }
 #[cfg(target_os = "linux")]
 impl SandboxEngine {
     #[must_use]
-    pub fn new(worker: tabernaculum::DirectWorker) -> Self {
+    pub fn new(worker: tabernaculum::Worker) -> Self {
         Self {
-            worker: tokio::sync::Mutex::new(worker),
+            worker: std::sync::Mutex::new(worker),
             next_id: std::sync::atomic::AtomicU64::new(1),
         }
     }
@@ -115,29 +115,28 @@ impl SandboxEngine {
 impl Engine for SandboxEngine {
     fn extract(&self, image: &FaceImage) -> Result<Result<FaceEmbedding, Failure>, Error> {
         use std::sync::atomic::Ordering;
-        // Runs on a blocking thread, so it may wait on the async worker.
-        let runtime = tokio::runtime::Handle::current();
-        let mut worker = self.worker.blocking_lock();
+        // A poisoned lock means a request panicked mid-exchange; the worker state is unknown.
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner().fail());
         let id = self.next_id.load(Ordering::Relaxed);
         let next_id = id
             .checked_add(1)
             .filter(|_| id != 0)
             .unwrap_or_else(|| worker.fail());
         self.next_id.store(next_id, Ordering::Relaxed);
-        let mut encoded = match encode_request(id, image) {
+        let encoded = match encode_request(id, image) {
             Ok(encoded) => encoded,
             Err(reason) => return Ok(Err(reason)),
         };
-        let bytes = encoded.len();
-        // TODO: tabernaculum drops the request buffer without zeroizing it.
-        let request = std::mem::take(&mut *encoded);
-        let response = match runtime.block_on(worker.exchange(request)) {
+        let response = match worker.exchange(&encoded) {
             Ok(response) => zeroize::Zeroizing::new(response),
             // Nothing was sent, so the worker stays trusted and the request alone fails.
             Err(tabernaculum::ConnectionError::InvalidRequest) => {
                 tracing::warn!(
                     dependency = "worker",
-                    bytes,
+                    bytes = encoded.len(),
                     "worker request rejected before sending"
                 );
                 return Ok(Err(Failure::InvalidRequest));
