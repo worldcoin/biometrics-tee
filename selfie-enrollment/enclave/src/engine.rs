@@ -124,17 +124,20 @@ impl Engine for SandboxEngine {
             .filter(|_| id != 0)
             .unwrap_or_else(|| worker.fail());
         self.next_id.store(next_id, Ordering::Relaxed);
-        let encoded = match encode_request(id, image) {
+        let mut encoded = match encode_request(id, image) {
             Ok(encoded) => encoded,
             Err(reason) => return Ok(Err(reason)),
         };
-        let response = match runtime.block_on(worker.exchange(encoded.to_vec())) {
+        let bytes = encoded.len();
+        // TODO: tabernaculum drops the request buffer without zeroizing it.
+        let request = std::mem::take(&mut *encoded);
+        let response = match runtime.block_on(worker.exchange(request)) {
             Ok(response) => zeroize::Zeroizing::new(response),
             // Nothing was sent, so the worker stays trusted and the request alone fails.
             Err(tabernaculum::ConnectionError::InvalidRequest) => {
                 tracing::warn!(
                     dependency = "worker",
-                    bytes = encoded.len(),
+                    bytes,
                     "worker request rejected before sending"
                 );
                 return Ok(Err(Failure::InvalidRequest));
