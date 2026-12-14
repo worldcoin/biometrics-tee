@@ -4,11 +4,13 @@ mod fleet;
 mod host_client;
 mod pcr_registry;
 mod proof;
+mod replay;
 mod routes;
 
 use std::time::Duration;
 
 use anyhow::Context;
+use attested_request::replay::ReplayGuard;
 use aws_config::BehaviorVersion;
 use std::sync::Arc;
 use telemetry_batteries::tracing::middleware::TraceLayer;
@@ -20,6 +22,7 @@ use crate::{
     fleet::{DnsResolver, Fleet},
     host_client::HostClient,
     pcr_registry::PcrRegistry,
+    replay::DynamoReplayGuard,
 };
 
 fn verifier(
@@ -51,6 +54,7 @@ fn verifier(
 #[derive(Clone)]
 struct AppState {
     jobs: JobTable,
+    replay: Arc<dyn ReplayGuard>,
     bucket: PcpBucket,
     pcr_registry: Option<PcrRegistry>,
     biometric_engine_version: Option<String>,
@@ -84,10 +88,12 @@ async fn main() -> anyhow::Result<()> {
         "AWS region is not configured"
     );
     let verifier = verifier(&config, &aws_config)?;
-    let jobs = JobTable::new(
-        aws_sdk_dynamodb::Client::new(&aws_config),
-        config.dynamodb_table_name,
-    );
+    let dynamodb = aws_sdk_dynamodb::Client::new(&aws_config);
+    let jobs = JobTable::new(dynamodb.clone(), config.dynamodb_table_name.clone());
+    let replay = Arc::new(DynamoReplayGuard {
+        client: dynamodb,
+        table_name: config.dynamodb_table_name,
+    });
     let s3_config = aws_sdk_s3::config::Builder::from(&aws_config)
         .force_path_style(config.s3_force_path_style)
         .build();
@@ -110,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
 
     let state = AppState {
         jobs,
+        replay,
         bucket,
         pcr_registry,
         biometric_engine_version: config.biometric_engine_version,
@@ -202,6 +209,7 @@ mod tests {
     use async_trait::async_trait;
     use attested_request::{
         Platform,
+        replay::InMemoryReplayGuard,
         sign::Signer,
         test_util::{SoftwareSigner, TestClaims, TestIssuer, test_key},
     };
@@ -222,7 +230,8 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::{
-        AppState, fleet::Fleet, host_client::HostClient, pcr_registry::PcrRegistry, proof, routes,
+        AppState, fleet::Fleet, host_client::HostClient, pcr_registry::PcrRegistry, proof,
+        replay::REQUEST_BINDING, routes,
     };
 
     const CHALLENGE_ID: &str = "0b7f6c1e-6d3a-4f77-9c0d-2a1b9d5e4c31";
@@ -391,6 +400,7 @@ mod tests {
     fn unavailable_state() -> AppState {
         AppState {
             jobs: job_table("http://127.0.0.1:9"),
+            replay: Arc::new(InMemoryReplayGuard::default()),
             bucket: unavailable_bucket(),
             pcr_registry: None,
             biometric_engine_version: None,
@@ -416,8 +426,14 @@ mod tests {
         state
     }
 
+    fn attested_request() -> axum::http::request::Builder {
+        let mut binding = [0; 32];
+        fastrand::fill(&mut binding);
+        Request::builder().header(REQUEST_BINDING, STANDARD.encode(binding))
+    }
+
     fn init_request(device_key: Option<&str>, sub: &str, proof: &str) -> Request<Body> {
-        let mut request = Request::builder()
+        let mut request = attested_request()
             .method("POST")
             .uri("/v1/init-migration")
             .header(header::CONTENT_TYPE, "application/json");
@@ -592,7 +608,7 @@ mod tests {
             ..unavailable_state()
         });
         for key in [None, Some(" "), Some("device-key")] {
-            let mut request = Request::builder().uri("/v1/version");
+            let mut request = attested_request().uri("/v1/version");
             if let Some(key) = key {
                 request = request.header(DEVICE_KEY_THUMBPRINT, key);
             }
@@ -620,10 +636,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replayed_request_is_rejected_but_a_fresh_binding_succeeds() {
+        let router = routes::router(AppState {
+            biometric_engine_version: Some("engine-v2.20.0".to_owned()),
+            ..unavailable_state()
+        });
+        let request = |binding| {
+            Request::builder()
+                .uri("/v1/version")
+                .header(DEVICE_KEY_THUMBPRINT, "device-key")
+                .header(REQUEST_BINDING, STANDARD.encode([binding; 32]))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let first = router.clone().oneshot(request(1)).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let replay = router.clone().oneshot(request(1)).await.unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(error_code(replay).await, "replayed");
+        let fresh = router.oneshot(request(2)).await.unwrap();
+        assert_eq!(fresh.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn an_unconfigured_biometric_engine_version_is_unavailable() {
         let response = routes::router(unavailable_state())
             .oneshot(
-                Request::builder()
+                attested_request()
                     .uri("/v1/version")
                     .header(DEVICE_KEY_THUMBPRINT, "device-key")
                     .body(Body::empty())
@@ -1095,7 +1134,7 @@ mod tests {
     }
 
     fn migrations_request(method: &str, device_key: &str) -> Request<Body> {
-        Request::builder()
+        attested_request()
             .method(method)
             .uri("/v1/migrations/test-sub")
             .header(DEVICE_KEY_THUMBPRINT, device_key)

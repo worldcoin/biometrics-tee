@@ -515,6 +515,13 @@ where
             }
         })?
     };
+    #[cfg(any(test, feature = "test-util"))]
+    if request.headers().contains_key(DEVICE_KEY_THUMBPRINT) {
+        request.headers_mut().insert(
+            "x-attested-request-binding",
+            HeaderValue::from_str(&signed.request_binding).expect("base64 request binding"),
+        );
+    }
     for (name, value) in signed.headers() {
         request.headers_mut().insert(
             HeaderName::from_bytes(name.as_bytes()).expect("attested-request header names"),

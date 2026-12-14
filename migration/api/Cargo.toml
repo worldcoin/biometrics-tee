@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+attested-request.workspace = true
 aws-config.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 aws-sdk-dynamodb.workspace = true

@@ -6,6 +6,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
+    middleware::from_fn_with_state,
     routing::{get, post},
 };
 use di_migration_primitives::{
@@ -24,6 +25,7 @@ use crate::{
     error::ApiError,
     fleet::{FleetLoad, Placement},
     host_client::DispatchError,
+    replay::prevent_replay,
 };
 
 /// Bounds the subject we accept; real subjects are short opaque identifiers.
@@ -39,12 +41,13 @@ const AT_CAPACITY_RETRY_AFTER_SECS: u64 = 30;
 /// The public API the app calls, exposed through the gateway.
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/healthz", get(health))
-        .route("/readyz", get(ready))
         .route("/v1/version", get(version))
         .route("/v1/init-migration", post(init_migration))
         .route("/v1/migrations/{sub}", post(migrate).get(migration_status))
         .route("/v1/migrations/{sub}/ack", post(acknowledge))
+        .route_layer(from_fn_with_state(state.replay.clone(), prevent_replay))
+        .route("/healthz", get(health))
+        .route("/readyz", get(ready))
         .with_state(state)
 }
 

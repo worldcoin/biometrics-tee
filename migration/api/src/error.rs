@@ -1,5 +1,6 @@
 //! Every route returns [`ApiError`], so status, body and logging are decided in one place.
 
+use attested_request::RejectReason;
 use axum::{
     Json,
     http::{StatusCode, header},
@@ -77,6 +78,21 @@ impl ApiError {
     #[cfg(test)]
     pub const fn code(&self) -> &'static str {
         self.code
+    }
+
+    pub fn attestation(reason: RejectReason) -> Self {
+        let status = reason.status();
+        let error = Self::new(
+            status,
+            reason.as_str(),
+            "Request verification failed",
+            status.is_server_error(),
+        );
+        if reason == RejectReason::NonceStoreUnavailable {
+            error.with_dependency("dynamodb")
+        } else {
+            error
+        }
     }
 
     /// The attested key thumbprint header is missing, blank or oversized.

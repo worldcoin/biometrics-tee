@@ -27,9 +27,11 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use di_migration_client::{ClientError, MigrationApiClient};
 use di_migration_primitives::{
     EnclaveId, JobId, Status,
+    app_api::ErrorEnvelope,
     host_api::{AttestationResponse, Capacity, JobAccepted, JobRequest},
 };
 use di_migration_storage::{JobTable, PcpBucket};
@@ -252,6 +254,7 @@ async fn start_api(resources: &Resources, host: SocketAddr, proof: SocketAddr) -
         .env("HTTP_ADDR", format!("127.0.0.1:{port}"))
         .env("INTERNAL_HTTP_ADDR", format!("127.0.0.1:{internal_port}"))
         .env("DYNAMODB_TABLE_NAME", &resources.table)
+        .env("BIOMETRIC_ENGINE_VERSION", "test-engine")
         .env("PCP_BUCKET", &resources.bucket)
         .env("S3_FORCE_PATH_STYLE", "true")
         .env("PROOF_VERIFICATION_HOST", format!("http://{proof}"))
@@ -282,6 +285,33 @@ async fn start_api(resources: &Resources, host: SocketAddr, proof: SocketAddr) -
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     panic!("the API did not become ready");
+}
+
+#[tokio::test]
+#[ignore = "needs LocalStack"]
+async fn only_one_replica_accepts_the_same_request() {
+    let resources = resources(&sdk_config().await).await;
+    let host = host(Arc::default()).await;
+    let proof = proof_verification().await;
+    let (_first, first) = start_api(&resources, host, proof).await;
+    let (_second, second) = start_api(&resources, host, proof).await;
+    let http = reqwest::Client::new();
+    let request = |url: &str| {
+        http.get(format!("{url}/v1/version"))
+            .header("x-attested-key-thumbprint", DEVICE_KEY_THUMBPRINT)
+            .header("x-attested-request-binding", STANDARD.encode([1; 32]))
+            .send()
+    };
+    let (a, b) = tokio::join!(request(&first), request(&second));
+    let mut responses = [a.unwrap(), b.unwrap()];
+    responses.sort_by_key(reqwest::Response::status);
+    let [accepted, replay] = responses;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    let body = replay.json::<ErrorEnvelope>().await.unwrap();
+    assert_eq!(body.error.code, "replayed");
+    assert!(!body.allow_retry);
+    resources.delete().await;
 }
 
 #[tokio::test]
