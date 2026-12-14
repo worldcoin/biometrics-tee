@@ -13,13 +13,13 @@ use di_migration_enclave::{
     rng, server,
     startup_config::StartupConfig,
     state::EnclaveState,
-    worker::SandboxWorker,
+    worker::{SandboxWorker, WORKER_REQUEST_TIMEOUT, WORKER_STARTUP_TIMEOUT},
 };
 use di_migration_enclave_primitives::{MAX_MIGRATION_DIAGNOSTIC_BYTES, PONTIFEX_PORT};
 use pontifex::SecureModule;
 use tabernaculum::{
-    ConnectionConfig, Launcher, Limits, OneShotPool, PoolConfig, PoolError, SandboxConfig,
-    SeccompPolicy, WorkerOutput,
+    ConnectionConfig, Launcher, Limits, OneShotPool, PoolConfig, PoolError, RestartPolicy,
+    SandboxConfig, SeccompPolicy, WorkerOutput,
     bundle::{
         BootstrapConfig,
         enclave::{self, Bootstrap},
@@ -29,6 +29,14 @@ use tracing_subscriber::EnvFilter;
 
 /// Worker's virtual address-space limit: 8 GiB.
 const WORKER_ADDRESS_SPACE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Long enough that two slots hanging at startup exceed the default five failures, so a wedged
+/// pool exits the enclave instead of reporting healthy.
+const RESTART_WINDOW: Duration = Duration::from_secs(420);
+const _: () = assert!(
+    RESTART_WINDOW.as_secs() >= 3 * (WORKER_STARTUP_TIMEOUT.as_secs() + 20),
+    "restart window must fit three startup timeouts per slot"
+);
 
 /// The reviewed default seccomp policy, unchanged.
 static SANDBOX_POLICY: LazyLock<SeccompPolicy> = LazyLock::new(SeccompPolicy::default_worker);
@@ -69,8 +77,8 @@ pub(super) fn run() -> anyhow::Result<()> {
             output,
         },
         ConnectionConfig {
-            // Leave time inside the host's default five-minute request budget for PCP assembly.
-            request_timeout: Duration::from_secs(240),
+            startup_timeout: WORKER_STARTUP_TIMEOUT,
+            request_timeout: WORKER_REQUEST_TIMEOUT,
             max_request_bytes: di_worker_protocol::framing::MAX_FRAME_BYTES,
             // Allow a maximum-size report plus the existing biometric result budget.
             max_response_bytes: MAX_MIGRATION_DIAGNOSTIC_BYTES + 1024 * 1024,
@@ -81,6 +89,10 @@ pub(super) fn run() -> anyhow::Result<()> {
     let pool_config = PoolConfig {
         size: config.pool_size,
         ready: di_worker_protocol::protobuf::decode_ready,
+        restart: RestartPolicy {
+            window: RESTART_WINDOW,
+            ..RestartPolicy::default()
+        },
         ..PoolConfig::default()
     };
 

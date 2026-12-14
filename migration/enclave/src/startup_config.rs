@@ -22,9 +22,12 @@ pub struct StartupConfig {
 }
 
 /// Keeps a ready worker while another serves a request.
+const MIN_POOL_SIZE: usize = 2;
 const DEFAULT_POOL_SIZE: usize = 2;
 /// tabernaculum's `MAX_POOL_SIZE`; the pool rejects larger sizes at start too.
 const MAX_POOL_SIZE: usize = 64;
+#[cfg(target_os = "linux")]
+const _: () = assert!(MAX_POOL_SIZE == tabernaculum::MAX_POOL_SIZE);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
@@ -33,7 +36,7 @@ struct ConfigInput {
     pcp_kms_signing_key_arn: String,
     issuer_pubkey_x: String,
     issuer_pubkey_y: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pool_size: Option<usize>,
 }
 
@@ -63,8 +66,8 @@ impl StartupConfig {
 
         let pool_size = input.pool_size.unwrap_or(DEFAULT_POOL_SIZE);
         ensure!(
-            (DEFAULT_POOL_SIZE..=MAX_POOL_SIZE).contains(&pool_size),
-            "POOL_SIZE must be between {DEFAULT_POOL_SIZE} and {MAX_POOL_SIZE}"
+            (MIN_POOL_SIZE..=MAX_POOL_SIZE).contains(&pool_size),
+            "POOL_SIZE must be between {MIN_POOL_SIZE} and {MAX_POOL_SIZE}"
         );
 
         Ok(Self {
@@ -74,6 +77,11 @@ impl StartupConfig {
             pool_size,
         })
     }
+}
+
+/// Rejects an explicit `null`, which `Option` would read as absent.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<usize>, D::Error> {
+    usize::deserialize(deserializer).map(Some)
 }
 
 fn coordinate(input: &str) -> anyhow::Result<Fq> {
@@ -164,7 +172,14 @@ mod tests {
             input["POOL_SIZE"] = json!(size);
             assert_eq!(StartupConfig::from_value(input).unwrap().pool_size, size);
         }
-        for size in [json!(0), json!(1), json!(65), json!(-1), json!("2")] {
+        for size in [
+            json!(0),
+            json!(1),
+            json!(65),
+            json!(-1),
+            json!("2"),
+            Value::Null,
+        ] {
             let mut input = config();
             input["POOL_SIZE"] = size.clone();
             assert!(StartupConfig::from_value(input).is_err(), "{size}");
