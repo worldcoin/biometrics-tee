@@ -238,17 +238,10 @@ async fn start(
         .map_err(|error| error.to_string())?;
     eprintln!("enclave {} verified", response.enclave_id.as_str());
 
-    let response_status = reqwest::Client::new()
-        .put(&response.upload_url)
-        .timeout(Duration::from_secs(120))
-        .body(blob)
-        .send()
+    client
+        .upload_pcp(&response.upload_url, blob)
         .await
-        .map_err(|error| format!("upload failed: {}", error.without_url()))?
-        .status();
-    if !response_status.is_success() {
-        return Err(format!("upload failed with HTTP {response_status}"));
-    }
+        .map_err(|error| format!("upload failed: {error}"))?;
     let signer = device_signer(init);
     client
         .migrate(&init.integrity_token, &signer, &init.sub)

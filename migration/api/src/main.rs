@@ -453,7 +453,6 @@ mod tests {
         let writes = Arc::new(Mutex::new(Vec::new()));
         let mut state = state(vec![host], dynamodb(Arc::clone(&writes)).await).await;
         state.job_retention = Duration::from_secs(3600);
-        let presigned_url_ttl = state.presigned_url_ttl.as_secs();
 
         let response = routes::router(state).oneshot(valid_init()).await.unwrap();
 
@@ -489,7 +488,6 @@ mod tests {
             "the lock lasts the upload window"
         );
         assert_eq!(body["migrate_by"], active_until);
-        assert_eq!(body["upload_expires_at"], created_at + presigned_url_ttl);
     }
 
     const REGISTRY_JSON: &[u8] = b" { \"approved_builds\": [] }\n";

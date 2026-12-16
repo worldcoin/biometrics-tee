@@ -332,14 +332,10 @@ async fn a_migration_runs_from_init_to_download() {
         client.migrate(&token, &signer, &sub).await,
         Err(ClientError::HttpResponse { code, .. }) if code == "not_uploaded"
     ));
-    let uploaded = reqwest::Client::new()
-        .put(&init.upload_url)
-        .timeout(Duration::from_secs(30))
-        .body(PCP)
-        .send()
+    client
+        .upload_pcp(&init.upload_url, PCP.to_vec())
         .await
-        .expect("upload request should reach S3");
-    assert!(uploaded.status().is_success(), "upload should succeed");
+        .expect("upload should succeed");
     let migrating = client
         .migrate(&token, &signer, &sub)
         .await

@@ -182,7 +182,6 @@ async fn init_migration(
         attestation: attestation.attestation,
         enclave_public_key: attestation.enclave_public_key,
         upload_url,
-        upload_expires_at: Some(now + state.presigned_url_ttl.as_secs()),
         migrate_by: job.active_until,
         approved_pcr_registry,
     }))
