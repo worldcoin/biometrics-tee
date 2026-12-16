@@ -7,10 +7,7 @@ pub use registry::RegistryVerificationError;
 
 pub use orb_pcp_defs::v1::Migration;
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::{sync::Arc, time::Duration};
 
 use attested_request::{
     base::CanonicalRequest,
@@ -35,8 +32,6 @@ pub use error::ClientError;
 
 const VERSION_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
-const PCP_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
-const SUBMIT_RESERVE: Duration = Duration::from_secs(10);
 
 /// Decodes the binary `migration.pb` contents extracted from a PCP.
 ///
@@ -87,31 +82,34 @@ pub struct StartMigration<'a, S> {
 }
 
 impl MigrationApiClient {
-    /// Uses the supplied HTTP client for API requests and artifact transfers by default.
+    /// Uses the supplied HTTP client for API requests and artifact transfers.
     ///
     /// Configure connection and request timeouts on `http` before passing it here.
     /// The version lookup overrides the request timeout to ten seconds. PCP and debug report
     /// downloads use five minutes. These timeouts include body transfer; the supplied connection
     /// timeout still applies.
     pub fn with_http_client(base_url: &Url, http: reqwest::Client) -> Result<Self, ClientError> {
+        Self::with_http_clients(base_url, http.clone(), http)
+    }
+
+    /// Uses `upload_http` for the sealed PCP PUT and `http` for API requests and downloads.
+    /// Configure the upload deadline on `upload_http` before passing it here.
+    pub fn with_http_clients(
+        base_url: &Url,
+        http: reqwest::Client,
+        upload_http: reqwest::Client,
+    ) -> Result<Self, ClientError> {
         if base_url.cannot_be_a_base() {
             return Err(ClientError::InvalidBaseUrl {
                 base_url: base_url.clone(),
             });
         }
         Ok(Self {
-            upload_http: http.clone(),
             http,
+            upload_http,
             base_url: base_url.clone(),
             attested_key_thumbprint: None,
         })
-    }
-
-    /// Overrides the client used for the sealed PCP PUT.
-    #[must_use]
-    pub fn with_upload_client(mut self, http: reqwest::Client) -> Self {
-        self.upload_http = http;
-        self
     }
 
     /// Sets the attested key thumbprint header for tests and local tooling without an auth proxy.
@@ -298,7 +296,7 @@ impl MigrationApiClient {
     fn url(&self, segments: &[&str]) -> Url {
         let mut url = self.base_url.clone();
         url.path_segments_mut()
-            .expect("checked to be a base URL in with_http_client")
+            .expect("checked to be a base URL at construction")
             .pop_if_empty()
             .extend(segments);
         url
@@ -377,11 +375,10 @@ impl MigrationApiClient {
 
     /// Uploads a sealed PCP to a presigned URL returned by [`Self::init_migration`].
     pub async fn upload_pcp(&self, upload_url: &str, pcp: Vec<u8>) -> Result<(), ClientError> {
-        Self::put_pcp(self.upload_http.put(upload_url).body(pcp)).await
-    }
-
-    async fn put_pcp(request: RequestBuilder) -> Result<(), ClientError> {
-        let response = request
+        let response = self
+            .upload_http
+            .put(upload_url)
+            .body(pcp)
             .send()
             .await
             .map_err(|error| ClientError::Transport(error.without_url()))?;
@@ -423,7 +420,6 @@ impl MigrationApiClient {
             .init_migration(integrity_token, signer, sub, proof, challenge_id)
             .await?;
         let upload_url = response.upload_url.clone();
-        let migrate_by = response.migrate_by;
         let (blob, opener) = attest_and_seal(
             verifier.clone(),
             response,
@@ -432,28 +428,10 @@ impl MigrationApiClient {
             device_public_key.to_owned(),
         )
         .await?;
-        let timeout = pcp_upload_timeout(migrate_by, SystemTime::now())?;
-        Self::put_pcp(self.upload_http.put(upload_url).body(blob).timeout(timeout)).await?;
+        self.upload_pcp(&upload_url, blob).await?;
         self.migrate(integrity_token, signer, sub).await?;
         Ok(opener.into_secret_bytes())
     }
-}
-
-fn pcp_upload_timeout(migrate_by: u64, now: SystemTime) -> Result<Duration, ClientError> {
-    let now = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_err(|error| ClientError::ClientOperationFailed {
-            reason: "invalid_device_clock",
-            source: Box::new(error),
-        })?;
-    let timeout = Duration::from_secs(migrate_by)
-        .saturating_sub(now)
-        .saturating_sub(SUBMIT_RESERVE)
-        .min(PCP_UPLOAD_TIMEOUT);
-    if timeout.is_zero() {
-        return Err(ClientError::UploadWindowExpired);
-    }
-    Ok(timeout)
 }
 
 async fn unseal_response(
@@ -759,7 +737,7 @@ mod tests {
             .read_timeout(Duration::from_millis(150))
             .build()
             .unwrap();
-        let client = MigrationApiClient::with_http_client(&url, api_http).unwrap();
+        let client = MigrationApiClient::with_http_client(&url, api_http.clone()).unwrap();
         let err = client
             .upload_pcp(upload_url.as_str(), b"sealed pcp".to_vec())
             .await
@@ -770,8 +748,8 @@ mod tests {
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap();
-        client
-            .with_upload_client(upload_http)
+        MigrationApiClient::with_http_clients(&url, api_http, upload_http)
+            .unwrap()
             .with_attested_key_thumbprint("device-key")
             .upload_pcp(upload_url.as_str(), b"sealed pcp".to_vec())
             .await
