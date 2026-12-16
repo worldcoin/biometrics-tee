@@ -21,6 +21,7 @@ export HOST_PORT="${HOST_PORT:-8000}"
 export S3_FORCE_PATH_STYLE=true
 # The proof-verification service in docker-compose.yml emulates KMS Sign and PVS.
 export AWS_ENDPOINT_URL_KMS="${AWS_ENDPOINT_URL_KMS:-http://127.0.0.1:8081}"
+export PROOF_JWT_ALGORITHM="${PROOF_JWT_ALGORITHM-ML-DSA-65}"
 export PROOF_JWT_KMS_KEY_ID="${PROOF_JWT_KMS_KEY_ID:-alias/di-migration-proof}"
 export PROOF_VERIFICATION_HOST="${PROOF_VERIFICATION_HOST:-http://127.0.0.1:8081}"
 

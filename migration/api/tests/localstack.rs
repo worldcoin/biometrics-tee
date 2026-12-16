@@ -188,7 +188,7 @@ async fn proof_bearer_uses_ml_dsa_65() {
             .endpoint_url(&host)
             .build(),
     );
-    let provider = JwtAuthProvider::new(kms, PROOF_KMS_KEY_ID, "tee-migration").unwrap();
+    let provider = JwtAuthProvider::new_ml_dsa_65(kms, PROOF_KMS_KEY_ID, "tee-migration").unwrap();
     let client = Client::new(
         Config {
             host,
@@ -317,6 +317,7 @@ async fn start_api(resources: &Resources, host: SocketAddr, proof: SocketAddr) -
         .env("S3_FORCE_PATH_STYLE", "true")
         .env("PROOF_VERIFICATION_HOST", format!("http://{proof}"))
         .env("AWS_ENDPOINT_URL_KMS", format!("http://{proof}"))
+        .env("PROOF_JWT_ALGORITHM", "ML-DSA-65")
         .env("PROOF_JWT_KMS_KEY_ID", PROOF_KMS_KEY_ID)
         .env("HOST_SERVICE", host.ip().to_string())
         .env("HOST_PORT", host.port().to_string())

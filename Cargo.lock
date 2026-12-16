@@ -229,7 +229,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 [[package]]
 name = "api-types"
 version = "0.1.0"
-source = "git+https://github.com/worldcoin/world-id-proof-verification?rev=03370d4b4e7191283a8aaa64557f741fcbaefec9#03370d4b4e7191283a8aaa64557f741fcbaefec9"
+source = "git+https://github.com/worldcoin/world-id-proof-verification?rev=90e18c21e221a8076a4c660f1c496a34222c566c#90e18c21e221a8076a4c660f1c496a34222c566c"
 dependencies = [
  "axum",
  "chrono",
@@ -652,7 +652,7 @@ dependencies = [
  "getrandom 0.3.4",
  "http",
  "jsonwebtoken",
- "p256",
+ "p256 0.13.2",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -4443,6 +4443,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "p256"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
+dependencies = [
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
+ "primefield",
+ "primeorder 0.14.0",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "p384"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7590,13 +7603,14 @@ dependencies = [
 [[package]]
 name = "world-id-proof-verification-client"
 version = "0.1.0"
-source = "git+https://github.com/worldcoin/world-id-proof-verification?rev=03370d4b4e7191283a8aaa64557f741fcbaefec9#03370d4b4e7191283a8aaa64557f741fcbaefec9"
+source = "git+https://github.com/worldcoin/world-id-proof-verification?rev=90e18c21e221a8076a4c660f1c496a34222c566c#90e18c21e221a8076a4c660f1c496a34222c566c"
 dependencies = [
  "api-types",
  "async-trait",
  "attested-request",
  "aws-sdk-kms",
  "base64 0.22.1",
+ "p256 0.14.0",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
