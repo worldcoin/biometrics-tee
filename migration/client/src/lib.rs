@@ -46,8 +46,8 @@ pub fn parse_migration_pb(bytes: &[u8]) -> Result<Migration, ClientError> {
 
 #[derive(Debug, Clone)]
 pub struct MigrationApiClient {
-    http: reqwest::Client,
-    upload_http: reqwest::Client,
+    http_client: reqwest::Client,
+    upload_http_client: reqwest::Client,
     /// Routes are appended to its path as segments.
     base_url: Url,
     /// Sent as [`DEVICE_KEY_THUMBPRINT`] when set.
@@ -84,20 +84,23 @@ pub struct StartMigration<'a, S> {
 impl MigrationApiClient {
     /// Uses the supplied HTTP client for API requests and artifact transfers.
     ///
-    /// Configure connection and request timeouts on `http` before passing it here.
+    /// Configure connection and request timeouts on `http_client` before passing it here.
     /// The version lookup overrides the request timeout to ten seconds. PCP and debug report
     /// downloads use five minutes. These timeouts include body transfer; the supplied connection
     /// timeout still applies.
-    pub fn with_http_client(base_url: &Url, http: reqwest::Client) -> Result<Self, ClientError> {
-        Self::with_http_clients(base_url, http.clone(), http)
+    pub fn with_http_client(
+        base_url: &Url,
+        http_client: reqwest::Client,
+    ) -> Result<Self, ClientError> {
+        Self::with_http_clients(base_url, http_client.clone(), http_client)
     }
 
-    /// Uses `upload_http` for the sealed PCP PUT and `http` for API requests and downloads.
-    /// Configure the upload deadline on `upload_http` before passing it here.
+    /// Uses `upload_http_client` for the sealed PCP PUT and `http_client` for API requests and downloads.
+    /// Configure the upload deadline on `upload_http_client` before passing it here.
     pub fn with_http_clients(
         base_url: &Url,
-        http: reqwest::Client,
-        upload_http: reqwest::Client,
+        http_client: reqwest::Client,
+        upload_http_client: reqwest::Client,
     ) -> Result<Self, ClientError> {
         if base_url.cannot_be_a_base() {
             return Err(ClientError::InvalidBaseUrl {
@@ -105,8 +108,8 @@ impl MigrationApiClient {
             });
         }
         Ok(Self {
-            http,
-            upload_http,
+            http_client,
+            upload_http_client,
             base_url: base_url.clone(),
             attested_key_thumbprint: None,
         })
@@ -120,8 +123,8 @@ impl MigrationApiClient {
     pub fn with_attested_key_thumbprint(&self, attested_key_thumbprint: impl Into<String>) -> Self {
         Self {
             attested_key_thumbprint: Some(attested_key_thumbprint.into()),
-            http: self.http.clone(),
-            upload_http: self.upload_http.clone(),
+            http_client: self.http_client.clone(),
+            upload_http_client: self.upload_http_client.clone(),
             base_url: self.base_url.clone(),
         }
     }
@@ -137,7 +140,7 @@ impl MigrationApiClient {
         S::Error: std::error::Error + Send + Sync + 'static,
     {
         let mut request = self
-            .http
+            .http_client
             .get(self.url(&["v1", "version"]))
             .timeout(VERSION_REQUEST_TIMEOUT);
         if let Some(attested_key_thumbprint) = &self.attested_key_thumbprint {
@@ -145,7 +148,7 @@ impl MigrationApiClient {
         }
         let signed = sign(request, integrity_token, Arc::clone(signer)).await?;
         let response = self
-            .http
+            .http_client
             .execute(signed)
             .await
             .map_err(ClientError::Transport)?;
@@ -182,7 +185,7 @@ impl MigrationApiClient {
 
         let url = self.url(&["v1", "init-migration"]);
         let mut request = self
-            .http
+            .http_client
             .post(url)
             .header(CONTENT_TYPE, "application/json")
             .body(body);
@@ -192,7 +195,7 @@ impl MigrationApiClient {
 
         let signed = sign(request, integrity_token, Arc::clone(signer)).await?;
         let response = self
-            .http
+            .http_client
             .execute(signed)
             .await
             .map_err(ClientError::Transport)?;
@@ -214,14 +217,14 @@ impl MigrationApiClient {
         S: Signer + Send + Sync + 'static,
         S::Error: std::error::Error + Send + Sync + 'static,
     {
-        let mut request = self.http.post(self.url(&["v1", "migrations", sub]));
+        let mut request = self.http_client.post(self.url(&["v1", "migrations", sub]));
         if let Some(attested_key_thumbprint) = &self.attested_key_thumbprint {
             request = request.header(DEVICE_KEY_THUMBPRINT, attested_key_thumbprint);
         }
         let request = sign(request, integrity_token, Arc::clone(signer)).await?;
 
         let response = self
-            .http
+            .http_client
             .execute(request)
             .await
             .map_err(ClientError::Transport)?;
@@ -243,7 +246,7 @@ impl MigrationApiClient {
         S::Error: std::error::Error + Send + Sync + 'static,
     {
         let mut request = self
-            .http
+            .http_client
             .post(self.url(&["v1", "migrations", sub, "ack"]))
             .json(&AcknowledgeMigrationRequest {
                 job_id: job_id.clone(),
@@ -253,7 +256,7 @@ impl MigrationApiClient {
         }
         let request = sign(request, integrity_token, Arc::clone(signer)).await?;
         let response = self
-            .http
+            .http_client
             .execute(request)
             .await
             .map_err(ClientError::Transport)?;
@@ -278,14 +281,14 @@ impl MigrationApiClient {
         S: Signer + Send + Sync + 'static,
         S::Error: std::error::Error + Send + Sync + 'static,
     {
-        let mut request = self.http.get(self.url(&["v1", "migrations", sub]));
+        let mut request = self.http_client.get(self.url(&["v1", "migrations", sub]));
         if let Some(attested_key_thumbprint) = &self.attested_key_thumbprint {
             request = request.header(DEVICE_KEY_THUMBPRINT, attested_key_thumbprint);
         }
         let request = sign(request, integrity_token, Arc::clone(signer)).await?;
 
         let response = self
-            .http
+            .http_client
             .execute(request)
             .await
             .map_err(ClientError::Transport)?;
@@ -314,7 +317,7 @@ impl MigrationApiClient {
         opener_key: Zeroizing<Vec<u8>>,
     ) -> Result<Zeroizing<Vec<u8>>, ClientError> {
         let response = self
-            .http
+            .http_client
             .get(download_url)
             .timeout(DOWNLOAD_TIMEOUT)
             .send()
@@ -346,7 +349,7 @@ impl MigrationApiClient {
         use di_migration_enclave_primitives::MAX_SEALED_MIGRATION_DIAGNOSTIC_BYTES;
 
         let mut response = self
-            .http
+            .http_client
             .get(debug_report_url)
             .timeout(DOWNLOAD_TIMEOUT)
             .send()
@@ -376,7 +379,7 @@ impl MigrationApiClient {
     /// Uploads a sealed PCP to a presigned URL returned by [`Self::init_migration`].
     pub async fn upload_pcp(&self, upload_url: &str, pcp: Vec<u8>) -> Result<(), ClientError> {
         let response = self
-            .upload_http
+            .upload_http_client
             .put(upload_url)
             .body(pcp)
             .send()
@@ -744,11 +747,11 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.reason(), "request_timeout");
 
-        let upload_http = reqwest::Client::builder()
+        let upload_http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap();
-        MigrationApiClient::with_http_clients(&url, api_http, upload_http)
+        MigrationApiClient::with_http_clients(&url, api_http, upload_http_client)
             .unwrap()
             .with_attested_key_thumbprint("device-key")
             .upload_pcp(upload_url.as_str(), b"sealed pcp".to_vec())
