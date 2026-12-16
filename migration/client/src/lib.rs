@@ -8,6 +8,7 @@ pub use registry::RegistryVerificationError;
 pub use orb_pcp_defs::v1::Migration;
 
 use std::{
+    future::Future,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
@@ -52,7 +53,6 @@ pub fn parse_migration_pb(bytes: &[u8]) -> Result<Migration, ClientError> {
 #[derive(Debug, Clone)]
 pub struct MigrationApiClient {
     http: reqwest::Client,
-    upload_http: Option<reqwest::Client>,
     /// Routes are appended to its path as segments.
     base_url: Url,
     /// Sent as [`DEVICE_KEY_THUMBPRINT`] when set.
@@ -87,7 +87,7 @@ pub struct StartMigration<'a, S> {
 }
 
 impl MigrationApiClient {
-    /// Uses the supplied HTTP client for API requests and artifact transfers.
+    /// Uses the supplied HTTP client for API requests and artifact downloads.
     ///
     /// Configure connection and request timeouts on `http` before passing it here.
     /// The version lookup overrides the request timeout to ten seconds. PCP and debug report
@@ -101,19 +101,9 @@ impl MigrationApiClient {
         }
         Ok(Self {
             http,
-            upload_http: None,
             base_url: base_url.clone(),
             attested_key_thumbprint: None,
         })
-    }
-
-    /// Uses a separately configured client for the sealed PCP PUT. A client without a read
-    /// timeout can wait for S3's response while a large request body is still being sent.
-    /// The PUT retains an overall deadline.
-    #[must_use]
-    pub fn with_upload_client(mut self, http: reqwest::Client) -> Self {
-        self.upload_http = Some(http);
-        self
     }
 
     /// Sets the attested key thumbprint header for tests and local tooling without an auth proxy.
@@ -375,66 +365,27 @@ impl MigrationApiClient {
         unseal_response(blob, opener_key).await
     }
 
-    /// Uploads a sealed PCP to a presigned URL returned by [`Self::init_migration`].
-    pub async fn upload_pcp(&self, upload_url: &str, pcp: Vec<u8>) -> Result<(), ClientError> {
-        self.put_pcp(upload_url, pcp, PCP_UPLOAD_TIMEOUT).await
-    }
-
-    async fn put_pcp(
-        &self,
-        upload_url: &str,
-        pcp: Vec<u8>,
-        timeout: Duration,
-    ) -> Result<(), ClientError> {
-        let response = self
-            .upload_http
-            .as_ref()
-            .unwrap_or(&self.http)
-            .put(upload_url)
-            .timeout(timeout)
-            .body(pcp)
-            .send()
-            .await
-            .map_err(|error| ClientError::Transport(error.without_url()))?;
-
-        let status = response.status();
-        if status.is_success() {
-            Ok(())
-        } else {
-            Err(ClientError::http(status))
-        }
-    }
-
-    /// Inits, verifies the enclave, seals and uploads the PCP, and starts the job.
+    /// Inits, verifies the enclave, and seals the PCP. The caller uploads the sealed PCP before
+    /// this method submits the job. The uploader receives the presigned URL, sealed bytes, and
+    /// the remaining upload budget.
     ///
     /// Returns the exported response secret for [`Self::fetch_pcp`] and
     /// [`Self::fetch_debug_report`]. The secret is zeroized on drop;
     /// keep it private and clone it when downloading both artifacts.
     /// Signing, attestation verification, and PCP sealing run on Tokio's blocking pool, keeping
     /// the caller's executor thread responsive.
-    /// Not retried here: each call creates a new migration record and must be re-signed.
-    pub async fn start_migration<S>(
+    /// The observer receives each attempted stage's name, elapsed time, and result. Error source
+    /// chains can include sensitive data; log only the bounded stage and outcome.
+    pub async fn start_migration<S, Upload>(
         &self,
         request: StartMigration<'_, S>,
-    ) -> Result<Zeroizing<Vec<u8>>, ClientError>
-    where
-        S: Signer + Send + Sync + 'static,
-        S::Error: std::error::Error + Send + Sync + 'static,
-    {
-        self.start_migration_observed(request, |_, _, _| {}).await
-    }
-
-    /// Like [`Self::start_migration`], with a callback after each attempted stage.
-    /// The callback receives the stage, elapsed time, and result. Error source chains can
-    /// include sensitive data; log only the bounded stage and outcome.
-    pub async fn start_migration_observed<S>(
-        &self,
-        request: StartMigration<'_, S>,
+        upload: impl FnOnce(String, Vec<u8>, Duration) -> Upload + Send,
         mut observe: impl FnMut(&'static str, Duration, Result<(), &ClientError>) + Send,
     ) -> Result<Zeroizing<Vec<u8>>, ClientError>
     where
         S: Signer + Send + Sync + 'static,
         S::Error: std::error::Error + Send + Sync + 'static,
+        Upload: Future<Output = Result<(), ClientError>> + Send,
     {
         let started = Instant::now();
         let response = self
@@ -447,7 +398,7 @@ impl MigrationApiClient {
             )
             .await;
         let response = observe_stage(&mut observe, "init", started, response)?;
-        let upload = PendingUpload {
+        let pending = PendingUpload {
             url: response.upload_url.clone(),
             expires_at: response.upload_expires_at,
             migrate_by: response.migrate_by,
@@ -462,25 +413,27 @@ impl MigrationApiClient {
         )
         .await;
         let (blob, opener) = observe_stage(&mut observe, "attest_and_seal", started, sealed)?;
-        self.upload_and_submit(&request, &upload, blob, &mut observe)
+        self.upload_and_submit(&request, pending, blob, upload, &mut observe)
             .await?;
         Ok(opener.into_secret_bytes())
     }
 
-    async fn upload_and_submit<S>(
+    async fn upload_and_submit<S, Upload>(
         &self,
         request: &StartMigration<'_, S>,
-        upload: &PendingUpload,
+        pending: PendingUpload,
         blob: Vec<u8>,
+        upload: impl FnOnce(String, Vec<u8>, Duration) -> Upload + Send,
         observe: &mut impl FnMut(&'static str, Duration, Result<(), &ClientError>),
     ) -> Result<(), ClientError>
     where
         S: Signer + Send + Sync + 'static,
         S::Error: std::error::Error + Send + Sync + 'static,
+        Upload: Future<Output = Result<(), ClientError>> + Send,
     {
         let started = Instant::now();
-        let result = match upload.timeout(SystemTime::now()) {
-            Ok(timeout) => self.put_pcp(&upload.url, blob, timeout).await,
+        let result = match pending.timeout(SystemTime::now()) {
+            Ok(timeout) => upload(pending.url, blob, timeout).await,
             Err(error) => Err(error),
         };
         observe_stage(observe, "pcp_upload", started, result)?;
@@ -680,7 +633,7 @@ mod tests {
     use axum::{
         Json, Router,
         http::StatusCode,
-        routing::{get, post, put},
+        routing::{get, post},
     };
 
     use super::{
@@ -846,54 +799,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pcp_upload_can_outlast_the_api_read_timeout_and_then_submit() {
-        let api_read_timeout = Duration::from_millis(300);
-        let upload_delay = Duration::from_millis(600);
+    async fn submission_waits_for_the_callers_upload() {
         let uploaded = Arc::new(AtomicBool::new(false));
-        let (url, server) = serve(
-            Router::new()
-                .route(
-                    "/pcp",
-                    put({
-                        let uploaded = uploaded.clone();
-                        move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
-                            let uploaded = uploaded.clone();
-                            async move {
-                                assert_eq!(headers["user-agent"], "upload-client");
-                                assert_eq!(body.as_ref(), b"sealed pcp");
-                                tokio::time::sleep(upload_delay).await;
-                                uploaded.store(true, Ordering::SeqCst);
-                                StatusCode::NO_CONTENT
-                            }
-                        }
-                    }),
-                )
-                .route(
-                    "/v1/migrations/test-sub",
-                    post(move |headers: axum::http::HeaderMap| async move {
-                        assert_eq!(headers["user-agent"], "api-client");
-                        assert!(uploaded.load(Ordering::SeqCst));
-                        (
-                            StatusCode::ACCEPTED,
-                            Json(serde_json::json!({ "status": "migrating", "deadline": 123 })),
-                        )
-                    }),
-                ),
-        )
+        let submitted = Arc::new(AtomicBool::new(false));
+        let (url, server) = serve(Router::new().route(
+            "/v1/migrations/test-sub",
+            post({
+                let uploaded = uploaded.clone();
+                let submitted = submitted.clone();
+                move || async move {
+                    assert!(uploaded.load(Ordering::SeqCst));
+                    submitted.store(true, Ordering::SeqCst);
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(serde_json::json!({ "status": "migrating", "deadline": 123 })),
+                    )
+                }
+            }),
+        ))
         .await;
 
-        let http = reqwest::Client::builder()
-            .user_agent("api-client")
-            .read_timeout(api_read_timeout)
-            .build()
-            .unwrap();
-        let upload_http = reqwest::Client::builder()
-            .user_agent("upload-client")
-            .build()
-            .unwrap();
-        let client = MigrationApiClient::with_http_client(&url, http)
+        let client = MigrationApiClient::with_http_client(&url, reqwest::Client::new())
             .unwrap()
-            .with_upload_client(upload_http)
             .with_attested_key_thumbprint("device-key");
         let signer = Arc::new(test_signer());
         let request = StartMigration {
@@ -911,28 +838,49 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let upload = PendingUpload {
-            url: url.join("pcp").unwrap().to_string(),
+        let upload_url = url.join("pcp").unwrap().to_string();
+        let pending = || PendingUpload {
+            url: upload_url.clone(),
             expires_at: Some(now + 60),
             migrate_by: now + 60,
         };
+
+        assert!(matches!(
+            client
+                .upload_and_submit(
+                    &request,
+                    pending(),
+                    b"sealed pcp".to_vec(),
+                    |_, _, _| async { Err(ClientError::UploadWindowExpired) },
+                    &mut |_, _, _| {},
+                )
+                .await,
+            Err(ClientError::UploadWindowExpired)
+        ));
+        assert!(!submitted.load(Ordering::SeqCst));
+
         let mut stages = Vec::new();
         client
             .upload_and_submit(
                 &request,
-                &upload,
+                pending(),
                 b"sealed pcp".to_vec(),
-                &mut |stage, elapsed, result| {
+                |url, bytes, budget| async move {
+                    assert_eq!(url, upload_url);
+                    assert_eq!(bytes, b"sealed pcp");
+                    assert!(budget <= Duration::from_secs(50));
+                    uploaded.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                &mut |stage, _, result| {
                     assert!(result.is_ok());
-                    if stage == "pcp_upload" {
-                        assert!(elapsed > api_read_timeout);
-                    }
                     stages.push(stage);
                 },
             )
             .await
             .unwrap();
         assert_eq!(stages, ["pcp_upload", "submit"]);
+        assert!(submitted.load(Ordering::SeqCst));
         server.abort();
     }
 

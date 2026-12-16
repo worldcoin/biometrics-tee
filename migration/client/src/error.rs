@@ -33,7 +33,7 @@ pub enum ClientError {
 
 impl ClientError {
     /// Fallback for HTTP failures without a structured API error envelope.
-    pub(crate) fn http(status: StatusCode) -> Self {
+    pub fn http(status: StatusCode) -> Self {
         Self::HttpResponse {
             status,
             code: "unexpected_status".into(),
