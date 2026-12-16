@@ -19,9 +19,9 @@ export BIOMETRIC_ENGINE_VERSION="${BIOMETRIC_ENGINE_VERSION:-local-dev}"
 export HOST_SERVICE="${HOST_SERVICE:-localhost}"
 export HOST_PORT="${HOST_PORT:-8000}"
 export S3_FORCE_PATH_STYLE=true
-# LocalStack alias created by scripts/localstack-init.sh. KMS Sign accepts an alias as a key id.
-export PROOF_JWT_KMS_KEY_ID=alias/di-migration-proof
-# nginx service in docker-compose.yml. It accepts every POST /api/v4/verify.
+# The proof-verification service in docker-compose.yml emulates KMS Sign and PVS.
+export AWS_ENDPOINT_URL_KMS="${AWS_ENDPOINT_URL_KMS:-http://127.0.0.1:8081}"
+export PROOF_JWT_KMS_KEY_ID="${PROOF_JWT_KMS_KEY_ID:-alias/di-migration-proof}"
 export PROOF_VERIFICATION_HOST="${PROOF_VERIFICATION_HOST:-http://127.0.0.1:8081}"
 
 exec cargo run -p migration-api "$@"

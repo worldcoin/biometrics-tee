@@ -3,7 +3,10 @@
 WIP
 
 The API uses the [shared proof verification client](https://github.com/worldcoin/world-id-proof-verification/tree/main/client),
-pinned to tag `v1.0.0` in `Cargo.toml`, for verification and cached KMS-signed service JWTs.
+pinned in `Cargo.toml`, for verification and cached ML-DSA-65 service JWTs.
+Set `PROOF_JWT_KMS_KEY_ID` to an AWS KMS `ML_DSA_65` signing key. Use the full
+key or alias ARN for cross-account signing. The verifier must trust that key
+for `PROOF_JWT_SUBJECT` (default `tee-migration`).
 The verification service must support its request body: UUID `challenge_id`,
 `credential_sub`, and `proof`. Challenge type is recovered from the stored challenge;
 `PROOF_CHALLENGE_TYPE` is no longer configured on the migration API.

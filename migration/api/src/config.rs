@@ -60,6 +60,7 @@ pub struct Config {
     pub proof_max_conns: usize,
     #[arg(long, env = "PROOF_MAX_PROOF_BODY_BYTES", default_value_t = 1 << 20)]
     pub proof_max_proof_body_bytes: u64,
+    /// AWS KMS ML_DSA_65 signing key. Use a key or alias ARN across accounts.
     #[arg(long, env = "PROOF_JWT_KMS_KEY_ID")]
     pub proof_jwt_kms_key_id: String,
     #[arg(long, env = "PROOF_JWT_SUBJECT", default_value = "tee-migration")]

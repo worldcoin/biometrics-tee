@@ -1,7 +1,7 @@
 //! Runs the `migration-api` binary against `LocalStack` through init, upload, migrate and status,
 //! with a stand-in host that finishes the job the way the real one does.
 //!
-//! Needs `LocalStack` with S3, `DynamoDB` and KMS, e.g. `docker compose -f
+//! Needs `LocalStack` with S3 and `DynamoDB`, e.g. `docker compose -f
 //! migration/api/docker-compose.yml up -d localstack`, then
 //! `cargo test -p migration-api --test localstack -- --ignored`.
 //! `LOCALSTACK_ENDPOINT` overrides the default `http://localhost:4566`.
@@ -21,11 +21,15 @@ use attested_request::{
 use aws_sdk_dynamodb::types::{
     AttributeDefinition, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType,
 };
-use aws_sdk_kms::types::{KeySpec, KeyUsageType};
 use axum::{
     Json, Router,
-    http::StatusCode,
+    body::Bytes,
+    http::{HeaderMap, StatusCode, header},
     routing::{get, post},
+};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use di_migration_client::{ClientError, MigrationApiClient};
 use di_migration_primitives::{
@@ -33,10 +37,14 @@ use di_migration_primitives::{
     host_api::{AttestationResponse, Capacity, JobAccepted, JobRequest},
 };
 use di_migration_storage::{JobTable, PcpBucket};
+use serde_json::{Value, json};
+use world_id_proof_verification_client::{Client, Config, JwtAuthProvider, VERIFY_PATH};
 
 const DEVICE_KEY_THUMBPRINT: &str = "device-key";
 const CHALLENGE_ID: &str = "0b7f6c1e-6d3a-4f77-9c0d-2a1b9d5e4c31";
 const PCP: &[u8] = b"sealed pcp";
+const PROOF_KMS_KEY_ID: &str = "alias/di-migration-proof";
+const TEST_SIGNATURE: [u8; 3309] = [0; 3309];
 
 fn test_signer() -> SoftwareSigner {
     SoftwareSigner::new(test_key("localstack"), Platform::Android)
@@ -124,13 +132,79 @@ async fn host(jobs: Arc<Mutex<Vec<JobRequest>>>) -> SocketAddr {
     .await
 }
 
-/// The proof-verification service, accepting every proof.
+/// LocalStack v3 handles storage. This endpoint checks the KMS and PVS wire
+/// contracts using a fixture signature.
 async fn proof_verification() -> SocketAddr {
-    serve(Router::new().route(
-        world_id_proof_verification_client::VERIFY_PATH,
-        post(|| async { StatusCode::OK }),
-    ))
+    serve(
+        Router::new()
+            .route(
+                "/",
+                post(|headers: HeaderMap, body: Bytes| async move {
+                    assert_eq!(headers["x-amz-target"], "TrentService.Sign");
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(request["SigningAlgorithm"], "ML_DSA_SHAKE_256");
+                    assert_eq!(request["MessageType"], "RAW");
+                    assert_eq!(request["KeyId"], PROOF_KMS_KEY_ID);
+                    (
+                        [(header::CONTENT_TYPE, "application/x-amz-json-1.1")],
+                        Json(json!({
+                            "KeyId": PROOF_KMS_KEY_ID,
+                            "Signature": STANDARD.encode(TEST_SIGNATURE),
+                            "SigningAlgorithm": "ML_DSA_SHAKE_256"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                VERIFY_PATH,
+                post(|headers: HeaderMap| async move {
+                    let token = headers[header::AUTHORIZATION]
+                        .to_str()
+                        .unwrap()
+                        .strip_prefix("Bearer ")
+                        .unwrap();
+                    let [header, claims, signature]: [&str; 3] =
+                        token.split('.').collect::<Vec<_>>().try_into().unwrap();
+                    let header: Value =
+                        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).unwrap()).unwrap();
+                    let claims: Value =
+                        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).unwrap()).unwrap();
+                    assert_eq!(header["alg"], "ML-DSA-65");
+                    assert_eq!(claims["sub"], "tee-migration");
+                    assert_eq!(URL_SAFE_NO_PAD.decode(signature).unwrap(), TEST_SIGNATURE);
+                    StatusCode::OK
+                }),
+            ),
+    )
     .await
+}
+
+#[tokio::test]
+async fn proof_bearer_uses_ml_dsa_65() {
+    let host = format!("http://{}", proof_verification().await);
+    let sdk_config = sdk_config().await;
+    let kms = aws_sdk_kms::Client::from_conf(
+        aws_sdk_kms::config::Builder::from(&sdk_config)
+            .endpoint_url(&host)
+            .build(),
+    );
+    let provider = JwtAuthProvider::new(kms, PROOF_KMS_KEY_ID, "tee-migration").unwrap();
+    let client = Client::new(
+        Config {
+            host,
+            timeout: Duration::from_secs(5),
+            pool_max_idle_per_host: 1,
+        },
+        Arc::new(provider),
+    )
+    .unwrap();
+    let request = serde_json::from_value(json!({
+        "challenge_id": CHALLENGE_ID,
+        "credential_sub": format!("0x{}7", "0".repeat(63)),
+        "proof": "YQ==",
+    }))
+    .unwrap();
+    client.verify(request).await.unwrap();
 }
 
 /// Kills the API when the test ends, pass or fail.
@@ -149,7 +223,6 @@ struct Resources {
     dynamodb: aws_sdk_dynamodb::Client,
     bucket: String,
     table: String,
-    kms_key_id: String,
 }
 
 async fn resources(config: &aws_config::SdkConfig) -> Resources {
@@ -189,23 +262,11 @@ async fn resources(config: &aws_config::SdkConfig) -> Resources {
         .send()
         .await
         .expect("table should be created");
-    let kms_key_id = aws_sdk_kms::Client::new(config)
-        .create_key()
-        .key_spec(KeySpec::EccNistP256)
-        .key_usage(KeyUsageType::SignVerify)
-        .send()
-        .await
-        .expect("key should be created")
-        .key_metadata
-        .expect("metadata")
-        .key_id;
-
     Resources {
         s3,
         dynamodb,
         bucket,
         table,
-        kms_key_id,
     }
 }
 
@@ -255,7 +316,8 @@ async fn start_api(resources: &Resources, host: SocketAddr, proof: SocketAddr) -
         .env("PCP_BUCKET", &resources.bucket)
         .env("S3_FORCE_PATH_STYLE", "true")
         .env("PROOF_VERIFICATION_HOST", format!("http://{proof}"))
-        .env("PROOF_JWT_KMS_KEY_ID", &resources.kms_key_id)
+        .env("AWS_ENDPOINT_URL_KMS", format!("http://{proof}"))
+        .env("PROOF_JWT_KMS_KEY_ID", PROOF_KMS_KEY_ID)
         .env("HOST_SERVICE", host.ip().to_string())
         .env("HOST_PORT", host.port().to_string())
         .env("CAPACITY_POLL_INTERVAL_SECS", "1")

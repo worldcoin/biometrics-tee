@@ -150,5 +150,5 @@ web-time = "1"
 webpki-roots = "1.0.10"
 # Migration only verifies credentials; protocol proof support pulls in unused compression code.
 world-id-primitives = { version = "0.15.0", default-features = false }
-world-id-proof-verification-client = { git = "https://github.com/worldcoin/world-id-proof-verification", tag = "v1.0.0" }
+world-id-proof-verification-client = { git = "https://github.com/worldcoin/world-id-proof-verification", rev = "03370d4b4e7191283a8aaa64557f741fcbaefec9" }
 zeroize = "1"
