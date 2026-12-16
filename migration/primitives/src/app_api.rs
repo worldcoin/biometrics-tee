@@ -41,6 +41,9 @@ pub struct InitMigrationResponse {
     pub enclave_public_key: String,
     /// Presigned S3 URL the sealed PCP is uploaded to with `PUT`.
     pub upload_url: String,
+    /// Unix seconds at which the upload URL expires. Absent on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_expires_at: Option<u64>,
     /// Unix seconds by which migrate must be called; later the app must init again.
     pub migrate_by: u64,
     /// The current approved PCR registry and its matching Sigstore bundle.

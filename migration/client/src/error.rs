@@ -25,6 +25,8 @@ pub enum ClientError {
     },
     #[error("the sealed debug report exceeds the {limit} byte limit")]
     DebugReportTooLarge { limit: usize },
+    #[error("the sealed PCP upload window has expired")]
+    UploadWindowExpired,
     #[error(transparent)]
     Sealing(#[from] SealingError),
 }
@@ -61,6 +63,7 @@ impl ClientError {
             Self::Transport(_) => "request_failed",
             Self::HttpResponse { code, .. } => code,
             Self::DebugReportTooLarge { .. } => "debug_report_too_large",
+            Self::UploadWindowExpired => "expired",
             Self::Sealing(error) => match error {
                 SealingError::MissingApprovedRegistry => "missing_approved_pcr_registry",
                 SealingError::Registry(_) => "invalid_approved_pcr_registry",
