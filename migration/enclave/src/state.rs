@@ -99,11 +99,6 @@ impl EnclaveState {
         self.manifest_signer.as_ref()
     }
 
-    /// Exits the enclave if the worker died.
-    pub fn check_worker(&self) {
-        self.worker.check_alive();
-    }
-
     /// Runs the provisioned biometric migration pipeline.
     ///
     /// # Errors
