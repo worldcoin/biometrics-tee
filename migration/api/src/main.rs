@@ -13,10 +13,12 @@ use aws_config::BehaviorVersion;
 use std::sync::Arc;
 use telemetry_batteries::tracing::middleware::TraceLayer;
 use tokio::net::TcpListener;
+use world_id_proof_verification_client::JwtAuthProvider;
 
 use di_migration_storage::{JobTable, PcpBucket};
 
 use crate::{
+    config::ProofJwtAlgorithm,
     fleet::{DnsResolver, Fleet},
     host_client::HostClient,
     pcr_registry::PcrRegistry,
@@ -26,11 +28,13 @@ fn verifier(
     config: &config::Config,
     aws_config: &aws_config::SdkConfig,
 ) -> anyhow::Result<proof::Verifier> {
-    let auth_provider = world_id_proof_verification_client::JwtAuthProvider::new(
-        aws_sdk_kms::Client::new(aws_config),
-        config.proof_jwt_kms_key_id.clone(),
-        config.proof_jwt_subject.clone(),
-    )?;
+    let kms = aws_sdk_kms::Client::new(aws_config);
+    let key_id = config.proof_jwt_kms_key_id.clone();
+    let subject = config.proof_jwt_subject.clone();
+    let auth_provider = match config.proof_jwt_algorithm {
+        ProofJwtAlgorithm::Es256 => JwtAuthProvider::new(kms, key_id, subject),
+        ProofJwtAlgorithm::MlDsa65 => JwtAuthProvider::new_ml_dsa_65(kms, key_id, subject),
+    }?;
 
     let client = world_id_proof_verification_client::Client::new(
         world_id_proof_verification_client::Config {

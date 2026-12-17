@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, time::Duration};
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use thiserror::Error;
 
 /// S3 rejects presigned URLs that outlive seven days.
@@ -60,6 +60,10 @@ pub struct Config {
     pub proof_max_conns: usize,
     #[arg(long, env = "PROOF_MAX_PROOF_BODY_BYTES", default_value_t = 1 << 20)]
     pub proof_max_proof_body_bytes: u64,
+    /// Algorithm for signing proof verification bearer JWTs.
+    #[arg(long, env = "PROOF_JWT_ALGORITHM", value_enum, default_value_t = ProofJwtAlgorithm::Es256)]
+    pub proof_jwt_algorithm: ProofJwtAlgorithm,
+    /// AWS KMS signing key matching the JWT algorithm. Use a key or alias ARN across accounts.
     #[arg(long, env = "PROOF_JWT_KMS_KEY_ID")]
     pub proof_jwt_kms_key_id: String,
     #[arg(long, env = "PROOF_JWT_SUBJECT", default_value = "tee-migration")]
@@ -77,6 +81,14 @@ pub struct Config {
     /// headroom for jobs admitted but not yet reported.
     #[arg(long, env = "ADMISSION_THRESHOLD_PERCENT", default_value_t = 70)]
     pub admission_threshold_percent: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum ProofJwtAlgorithm {
+    #[value(name = "ES256")]
+    Es256,
+    #[value(name = "ML-DSA-65")]
+    MlDsa65,
 }
 
 fn parse_presigned_url_ttl(raw: &str) -> Result<Duration, std::num::ParseIntError> {
@@ -201,7 +213,7 @@ fn valid_bucket_name(name: &str) -> bool {
 mod tests {
     use clap::Parser;
 
-    use super::Config;
+    use super::{Config, ProofJwtAlgorithm};
 
     const REQUIRED: [&str; 11] = [
         "migration-api",
@@ -227,6 +239,39 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn proof_jwt_algorithm_defaults_to_es256() {
+        let config = Config::try_parse_from(REQUIRED).expect("valid config");
+        assert_eq!(config.proof_jwt_algorithm, ProofJwtAlgorithm::Es256);
+    }
+
+    #[test]
+    fn proof_jwt_algorithm_accepts_supported_values() {
+        for (value, algorithm) in [
+            ("ES256", ProofJwtAlgorithm::Es256),
+            ("ML-DSA-65", ProofJwtAlgorithm::MlDsa65),
+        ] {
+            let config = Config::try_parse_from(
+                REQUIRED.into_iter().chain(["--proof-jwt-algorithm", value]),
+            )
+            .expect("supported algorithm");
+            assert_eq!(config.proof_jwt_algorithm, algorithm);
+        }
+    }
+
+    #[test]
+    fn proof_jwt_algorithm_rejects_unsupported_values() {
+        for value in ["es256", "ML_DSA_65", "none", ""] {
+            assert!(
+                Config::try_parse_from(
+                    REQUIRED.into_iter().chain(["--proof-jwt-algorithm", value])
+                )
+                .is_err(),
+                "accepted {value:?}"
+            );
+        }
     }
 
     #[test]
