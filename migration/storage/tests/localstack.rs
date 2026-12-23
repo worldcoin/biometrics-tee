@@ -11,7 +11,9 @@ use aws_sdk_dynamodb::types::{
     AttributeDefinition, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType,
 };
 use di_migration_primitives::{EnclaveId, JobId, Reason, Status};
-use di_migration_storage::{JobTable, NewJob, PcpBucket, StorageError, schema::pcp_key};
+use di_migration_storage::{
+    JobOwnership, JobTable, NewJob, PcpBucket, StorageError, schema::pcp_key,
+};
 
 const NOW: u64 = 1_800_000_000;
 
@@ -66,6 +68,7 @@ fn new_job(sub: &str, created_at: u64) -> NewJob {
         job_id: JobId::new(),
         sub: sub.to_owned(),
         attested_key_thumbprint: "device-key".to_owned(),
+        ownership: JobOwnership::Device,
         host_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)),
         enclave_id: EnclaveId::from_commitment([7; 32]),
         created_at,
@@ -284,6 +287,47 @@ async fn only_an_unclaimed_job_of_the_same_device_is_replaced() {
             .await,
         Err(StorageError::ActiveJob)
     );
+
+    client.delete_table().table_name(&name).send().await.ok();
+}
+
+#[tokio::test]
+#[ignore = "needs LocalStack"]
+async fn subject_replacement_allows_a_device_change_and_requires_the_same_mode() {
+    let (jobs, client, name) = table().await;
+    let legacy = new_job("sub-h", NOW);
+    jobs.create_job(&legacy).await.expect("legacy job created");
+
+    let mut subject = new_job("sub-h", NOW + 1);
+    subject.ownership = JobOwnership::Subject;
+    assert_eq!(
+        jobs.replace_job(&subject, &legacy.job_id).await,
+        Err(StorageError::ActiveJob)
+    );
+
+    let mut subject = new_job("sub-h", legacy.active_until + 1);
+    subject.ownership = JobOwnership::Subject;
+    jobs.create_job(&subject)
+        .await
+        .expect("subject job created");
+    let device_retry = new_job("sub-h", subject.created_at + 1);
+    assert_eq!(
+        jobs.replace_job(&device_retry, &subject.job_id).await,
+        Err(StorageError::ActiveJob)
+    );
+
+    let mut subject_retry = new_job("sub-h", subject.created_at + 1);
+    subject_retry.ownership = JobOwnership::Subject;
+    subject_retry.attested_key_thumbprint = "other-device".to_owned();
+    jobs.replace_job(&subject_retry, &subject.job_id)
+        .await
+        .expect("the same subject can replace the job from another device");
+
+    let latest = jobs.latest_job("sub-h").await.expect("read").expect("job");
+    assert_eq!(latest.job_id, subject_retry.job_id);
+    assert_eq!(latest.attested_key_thumbprint, "other-device");
+    assert!(latest.owned_by_subject("sub-h"));
+    assert!(!latest.owned_by_device("other-device"));
 
     client.delete_table().table_name(&name).send().await.ok();
 }

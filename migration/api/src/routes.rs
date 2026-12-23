@@ -16,7 +16,7 @@ use di_migration_primitives::{
     },
     host_api::JobRequest,
 };
-use di_migration_storage::{JobRecord, NewJob, StorageError, schema::pcp_key};
+use di_migration_storage::{JobOwnership, JobRecord, NewJob, StorageError, schema::pcp_key};
 use telemetry_batteries::reexports::metrics::counter;
 
 use crate::{
@@ -153,6 +153,7 @@ async fn init_migration(
         job_id: JobId::new(),
         sub: sub.to_owned(),
         attested_key_thumbprint,
+        ownership: JobOwnership::Device,
         // The address we reached, which migrate dials again.
         host_ip: host.ip(),
         enclave_id: attestation.enclave_id.clone(),
@@ -196,8 +197,7 @@ async fn replace_unclaimed_job(state: &AppState, job: &NewJob) -> Result<(), Api
         .await
         .map_err(|error| ApiError::storage("dynamodb", error.to_string()))?;
     let Some(current) = current.filter(|current| {
-        current.status == Status::Created
-            && current.attested_key_thumbprint == job.attested_key_thumbprint
+        current.status == Status::Created && current.owned_by_device(&job.attested_key_thumbprint)
     }) else {
         return Err(ApiError::migration_in_progress());
     };
@@ -308,7 +308,7 @@ async fn acknowledge(
         .await
         .map_err(|error| ApiError::storage("dynamodb", error.to_string()))?
         .ok_or_else(ApiError::not_found)?;
-    if job.attested_key_thumbprint != attested_key_thumbprint {
+    if !job.owned_by_device(&attested_key_thumbprint) {
         return Err(ApiError::device_key_mismatch());
     }
     match job.status {
@@ -452,7 +452,7 @@ async fn owned_job<'a>(
         .await
         .map_err(|error| ApiError::storage("dynamodb", error.to_string()))?
         .ok_or_else(ApiError::not_found)?;
-    if job.attested_key_thumbprint != attested_key_thumbprint {
+    if !job.owned_by_device(&attested_key_thumbprint) {
         return Err(ApiError::device_key_mismatch());
     }
     Ok((sub, job))

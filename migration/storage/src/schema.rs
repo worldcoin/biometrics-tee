@@ -19,6 +19,8 @@ pub mod attributes {
     pub const RESULT_KEY: &str = "result_key";
     /// The app's attested key thumbprint.
     pub const DEVICE_KEY_THUMBPRINT: &str = "attested_key_thumbprint";
+    /// The subject's lock ID, present only on subject-owned jobs.
+    pub const OWNER_SUBJECT_ID: &str = "owner_subject_id";
     /// The host the job is pinned to.
     pub const HOST_IP: &str = "host_ip";
     /// The enclave boot the PCP is sealed to.
