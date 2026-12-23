@@ -103,7 +103,7 @@ async fn version(
     ))
 }
 
-/// Verifies ownership, admits and places the job, and returns where to seal and upload the PCP.
+/// V1 verifies enrollment ownership once, before admitting the job.
 async fn init_migration(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -119,6 +119,15 @@ async fn init_migration(
         .await
         .map_err(|error| ApiError::proof(&error))?;
 
+    initialize_job(&state, sub, attested_key_thumbprint).await
+}
+
+/// Admits and places the job for an authorized subject and returns where to upload the PCP.
+async fn initialize_job(
+    state: &AppState,
+    sub: &str,
+    attested_key_thumbprint: String,
+) -> Result<Json<InitMigrationResponse>, ApiError> {
     // Admission before the lock: a full fleet leaves nothing to release.
     let host = match state.fleet.place() {
         Placement::Host(host) => host,
@@ -171,12 +180,12 @@ async fn init_migration(
             counter!("migration.init", "outcome" => "created").increment(1);
         }
         Err(StorageError::ActiveJob) => {
-            replace_unclaimed_job(&state, &job).await?;
+            replace_unclaimed_job(state, &job).await?;
             counter!("migration.init", "outcome" => "replaced").increment(1);
         }
         Err(error) => return Err(ApiError::storage("dynamodb", error.to_string())),
     }
-    tracing::info!(%sub, job_id = %job.job_id, "migration job created");
+    tracing::info!(job_id = %job.job_id, "migration job created");
     Ok(Json(InitMigrationResponse {
         enclave_id: attestation.enclave_id,
         attestation: attestation.attestation,
@@ -212,8 +221,6 @@ async fn replace_unclaimed_job(state: &AppState, job: &NewJob) -> Result<(), Api
         })
 }
 
-/// Hands the uploaded PCP's job to its host. The claim commits `migrating` first, so a retried
-/// migrate never runs the job twice; a dispatch failure fails the job and frees the `sub`.
 async fn migrate(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -225,6 +232,21 @@ async fn migrate(
         // A retry after an earlier call committed: report where that call left the job.
         return already_claimed(&job, now);
     }
+    let Some(deadline) = claim_job(&state, sub, &job, now).await? else {
+        // The latest job may have changed since the first read.
+        let (_, current) = owned_job(&state, &headers, sub).await?;
+        return already_claimed(&current, now);
+    };
+    dispatch_job(&state, sub, job, deadline).await
+}
+
+/// Commit the claim before dispatch. A lost race requires a fresh authorized read.
+async fn claim_job(
+    state: &AppState,
+    sub: &str,
+    job: &JobRecord,
+    now: u64,
+) -> Result<Option<u64>, ApiError> {
     if now > job.created_at + state.upload_window.as_secs() {
         return Err(ApiError::expired());
     }
@@ -235,25 +257,30 @@ async fn migrate(
         .map_err(|error| ApiError::storage("s3", error.to_string()))?;
     if !uploaded {
         counter!("migration.migrate", "outcome" => "not_uploaded").increment(1);
-        tracing::warn!(%sub, job_id = %job.job_id, "migration job not uploaded");
+        tracing::warn!(job_id = %job.job_id, "migration job not uploaded");
         return Err(ApiError::not_uploaded());
     }
 
     let deadline = now + state.job_deadline.as_secs();
-    tracing::info!(%sub, job_id = %job.job_id, deadline, "migration job claimed");
     match state.jobs.claim(&job.job_id, sub, now, deadline).await {
         Ok(()) => {
+            tracing::info!(job_id = %job.job_id, deadline, "migration job claimed");
             counter!("migration.migrate", "outcome" => "claimed").increment(1);
+            Ok(Some(deadline))
         }
-        Err(StorageError::UploadWindowPassed) => return Err(ApiError::expired()),
-        Err(StorageError::NotCreated) => {
-            // A concurrent migrate claimed it first.
-            let (_, job) = owned_job(&state, &headers, sub).await?;
-            return already_claimed(&job, now);
-        }
-        Err(error) => return Err(ApiError::storage("dynamodb", error.to_string())),
+        Err(StorageError::UploadWindowPassed) => Err(ApiError::expired()),
+        Err(StorageError::NotCreated) => Ok(None),
+        Err(error) => Err(ApiError::storage("dynamodb", error.to_string())),
     }
+}
 
+/// A dispatch failure fails the claimed job and frees the subject's lock.
+async fn dispatch_job(
+    state: &AppState,
+    sub: &str,
+    job: JobRecord,
+    deadline: u64,
+) -> Result<(StatusCode, Json<MigrateResponse>), ApiError> {
     let host = SocketAddr::new(job.host_ip, state.host_port);
     let request = JobRequest {
         object_key: pcp_key(&job.job_id),
@@ -279,7 +306,7 @@ async fn migrate(
         "reason" => reason.as_str()
     )
     .increment(1);
-    tracing::warn!(%sub, job_id = %job.job_id, %error, %host, dependency = "host", reason = reason.as_str(), "dispatch failed");
+    tracing::warn!(job_id = %job.job_id, %error, %host, dependency = "host", reason = reason.as_str(), "dispatch failed");
     match state
         .jobs
         .fail_dispatch(&job.job_id, sub, reason, unix_now())
@@ -291,8 +318,7 @@ async fn migrate(
     }
 }
 
-/// Acknowledges a successful download. Terminal migrated jobs cannot be claimed again,
-/// so deletion cannot race a migration. Persist the flag only after both deletes succeed.
+/// Authorize the requested attempt even when a newer migration exists.
 async fn acknowledge(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -311,6 +337,11 @@ async fn acknowledge(
     if job.attested_key_thumbprint != attested_key_thumbprint {
         return Err(ApiError::device_key_mismatch());
     }
+    acknowledge_job(&state, &job).await
+}
+
+/// Terminal migrated jobs cannot be claimed again. Persist the flag only after both deletes succeed.
+async fn acknowledge_job(state: &AppState, job: &JobRecord) -> Result<StatusCode, ApiError> {
     match job.status {
         Status::Created | Status::Migrating => return Err(ApiError::migration_in_progress()),
         Status::Failed => return Err(ApiError::invalid_state()),
@@ -337,17 +368,20 @@ async fn acknowledge(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The `sub`'s latest job. A `migrating` job past its deadline reads as `failed (timeout)`
-/// without a write; an unacknowledged `migrated` job carries a fresh download URL.
-/// Unacknowledged jobs may include a debug report URL when its lookup and signing succeed.
-/// Acknowledged migrations return their status without artifact links or S3 lookups.
-/// Ownership is checked against the stored attested key thumbprint before issuing a URL.
 async fn migration_status(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(sub): Path<String>,
 ) -> Result<Json<MigrationStatus>, ApiError> {
     let (_, job) = owned_job(&state, &headers, &sub).await?;
+    job_status(&state, job).await
+}
+
+/// The `sub`'s latest job. A `migrating` job past its deadline reads as `failed (timeout)`
+/// without a write; an unacknowledged `migrated` job carries a fresh download URL.
+/// Unacknowledged jobs may include a debug report URL when its lookup and signing succeed.
+/// Acknowledged migrations return their status without artifact links or S3 lookups.
+async fn job_status(state: &AppState, job: JobRecord) -> Result<Json<MigrationStatus>, ApiError> {
     let now = unix_now();
     let mut status = MigrationStatus {
         job_id: Some(job.job_id.clone()),
@@ -363,7 +397,7 @@ async fn migration_status(
         debug_report_url: None,
         debug_report_expires_at: None,
     };
-    tracing::info!(%sub, job_id = %job.job_id, status = %job.status.as_str(), "migration status checked");
+    tracing::info!(job_id = %job.job_id, status = %job.status.as_str(), "migration status checked");
     if job.acknowledged {
         return Ok(Json(status));
     }
@@ -373,7 +407,7 @@ async fn migration_status(
             status.reason = Some(Reason::Timeout);
             status.retry_policy = Some(Reason::Timeout.retry_policy());
             counter!("migration.status", "outcome" => "timeout").increment(1);
-            tracing::warn!(%sub, job_id = %job.job_id, status = %job.status.as_str(), "migration timed out");
+            tracing::warn!(job_id = %job.job_id, status = %job.status.as_str(), "migration timed out");
         }
         Status::Migrated => {
             status.download_url = Some(
@@ -385,7 +419,7 @@ async fn migration_status(
             );
             status.download_expires_at = Some(now + state.presigned_url_ttl.as_secs());
             counter!("migration.status", "outcome" => "download").increment(1);
-            tracing::info!(%sub, job_id = %job.job_id, status = %job.status.as_str(), "migration downloaded");
+            tracing::info!(job_id = %job.job_id, status = %job.status.as_str(), "migration downloaded");
         }
         _ => {}
     }

@@ -956,6 +956,7 @@ mod tests {
         writes: Vec<serde_json::Value>,
         write_status: Option<StatusCode>,
         latest_job_id: Option<&'static str>,
+        job_after_lost_claim: Option<(&'static str, serde_json::Value)>,
     }
 
     const JOB_ID: &str = "3f0c5e2a-8a51-4c47-9d8e-0b9f3c1d2e4a";
@@ -987,7 +988,7 @@ mod tests {
         row
     }
 
-    /// `DynamoDB` serving the `sub`'s lock and `table.job`, and accepting every transaction.
+    /// `DynamoDB` serving the `sub`'s lock and `table.job`.
     async fn job_dynamodb(table: Arc<Mutex<Table>>) -> SocketAddr {
         serve(Router::new().route(
             "/",
@@ -1012,6 +1013,19 @@ mod tests {
                         }
                     } else {
                         table.writes.push(body);
+                        if let Some((id, mut current)) = table.job_after_lost_claim.take() {
+                            table.latest_job_id = Some(id);
+                            current["id"] = serde_json::json!({"S": format!("job#{id}")});
+                            table.job = Some(current);
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                [(header::CONTENT_TYPE, AMZ_JSON)],
+                                serde_json::json!({
+                                    "__type": "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+                                    "CancellationReasons": [{"Code": "ConditionalCheckFailed"}, {"Code": "None"}],
+                                }).to_string(),
+                            );
+                        }
                         serde_json::json!({})
                     };
                     let status = if target.ends_with("GetItem") {
@@ -1419,6 +1433,40 @@ mod tests {
         assert_eq!(seen[0]["attested_key_thumbprint"], "device-key");
         assert!(seen[0].get("device_public_key").is_none());
         assert_eq!(seen[0]["enclave_id"], enclave_id().as_str());
+    }
+
+    #[tokio::test]
+    async fn a_lost_claim_rechecks_ownership_before_reporting_the_current_job() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let host = jobs_host(StatusCode::ACCEPTED, "", Arc::clone(&seen)).await;
+        let (state, table) =
+            migration_state(Some(job_row("created", now(), &[])), StatusCode::OK, host).await;
+        table.lock().unwrap().job_after_lost_claim = Some((
+            "00000000-0000-0000-0000-000000000001",
+            job_row(
+                "migrating",
+                now(),
+                &[
+                    (
+                        "attested_key_thumbprint",
+                        serde_json::json!({"S": "other-device"}),
+                    ),
+                    (
+                        "deadline",
+                        serde_json::json!({"N": (now() + 600).to_string()}),
+                    ),
+                ],
+            ),
+        ));
+
+        let response = routes::router(state)
+            .oneshot(migrations_request("POST", "device-key"))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(error_code(response).await, "device_key_mismatch");
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
