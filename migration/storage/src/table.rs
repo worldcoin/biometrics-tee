@@ -182,6 +182,15 @@ impl JobTable {
     }
 }
 
+/// The identity required to access a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobOwnership {
+    /// The attested device key owns the job.
+    Device,
+    /// The authenticated subject owns the job.
+    Subject,
+}
+
 /// A job to create at init, together with its account's lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewJob {
@@ -189,8 +198,10 @@ pub struct NewJob {
     pub job_id: JobId,
     /// The account the ownership proof was verified for.
     pub sub: String,
-    /// The app's attested key thumbprint; later calls must use the same key.
+    /// The app's attested key thumbprint, used for ownership in device mode.
     pub attested_key_thumbprint: String,
+    /// The ownership mode used by this job.
+    pub ownership: JobOwnership,
     /// The host the job is pinned to.
     pub host_ip: IpAddr,
     /// The enclave boot the app will seal the PCP to.
@@ -215,6 +226,8 @@ pub struct JobRecord {
     pub reason: Option<Reason>,
     /// The app's attested key thumbprint.
     pub attested_key_thumbprint: String,
+    /// The subject's lock ID, absent for device-owned jobs.
+    pub owner_subject_id: Option<String>,
     /// The host the job is pinned to.
     pub host_ip: IpAddr,
     /// The enclave boot the PCP is sealed to.
@@ -231,6 +244,22 @@ pub struct JobRecord {
     pub signup_id: Option<String>,
     /// Both PCP objects were deleted after download acknowledgement; false for older rows.
     pub acknowledged: bool,
+}
+
+impl JobRecord {
+    /// Whether this is a device-owned job belonging to the attested key.
+    #[must_use]
+    pub fn owned_by_device(&self, thumbprint: &str) -> bool {
+        self.owner_subject_id.is_none() && self.attested_key_thumbprint == thumbprint
+    }
+
+    /// Whether this is a subject-owned job belonging to the authenticated subject.
+    #[must_use]
+    pub fn owned_by_subject(&self, sub: &str) -> bool {
+        self.owner_subject_id
+            .as_ref()
+            .is_some_and(|owner| *owner == lock_id(sub))
+    }
 }
 
 /// A transaction item failed its condition.
@@ -270,13 +299,13 @@ impl JobTable {
     }
 
     /// Creates `job` in place of `previous`, the `sub`'s current job, while `previous` is still
-    /// `created` and belongs to the same device. Nothing was queued for it yet, so an app that
+    /// `created` and belongs to the same owner. Nothing was queued for it yet, so an app that
     /// lost its init response or never uploaded can start over instead of waiting out the lock.
     ///
     /// # Errors
     ///
     /// [`StorageError::ActiveJob`] when `previous` moved on, another job took the lock, or the
-    /// device differs; or the write failed.
+    /// ownership mode or owner differs; or the write failed.
     pub async fn replace_job(&self, job: &NewJob, previous: &JobId) -> Result<(), StorageError> {
         const OPERATION: &str = "DynamoDB TransactWriteItems";
         let lock_row = self
@@ -289,21 +318,31 @@ impl JobTable {
         let previous_row = ConditionCheck::builder()
             .table_name(&self.table_name)
             .key(attributes::ID, string(&row_id(previous)))
-            .condition_expression(
-                "#status = :created AND #attested_key_thumbprint = :attested_key_thumbprint",
-            )
             .expression_attribute_names("#status", attributes::STATUS)
-            .expression_attribute_names(
-                "#attested_key_thumbprint",
-                attributes::DEVICE_KEY_THUMBPRINT,
-            )
-            .expression_attribute_values(":created", string(Status::Created.as_str()))
-            .expression_attribute_values(
-                ":attested_key_thumbprint",
-                string(&job.attested_key_thumbprint),
-            )
-            .build()
-            .map_err(|error| failed(OPERATION, &error))?;
+            .expression_attribute_names("#owner_subject_id", attributes::OWNER_SUBJECT_ID)
+            .expression_attribute_values(":created", string(Status::Created.as_str()));
+        let previous_row = match job.ownership {
+            JobOwnership::Device => previous_row
+                .condition_expression(
+                    "#status = :created AND attribute_not_exists(#owner_subject_id) AND #attested_key_thumbprint = :attested_key_thumbprint",
+                )
+                .expression_attribute_names(
+                    "#attested_key_thumbprint",
+                    attributes::DEVICE_KEY_THUMBPRINT,
+                )
+                .expression_attribute_values(
+                    ":attested_key_thumbprint",
+                    string(&job.attested_key_thumbprint),
+                ),
+            JobOwnership::Subject => previous_row
+                .condition_expression("#status = :created AND #owner_subject_id = :owner_subject_id")
+                .expression_attribute_values(
+                    ":owner_subject_id",
+                    string(&lock_id(&job.sub)),
+                ),
+        }
+        .build()
+        .map_err(|error| failed(OPERATION, &error))?;
 
         let outcome = self
             .transact(vec![
@@ -323,7 +362,7 @@ impl JobTable {
 
     /// The new `created` row for `job`, written only if its ID is unused.
     fn job_row(&self, job: &NewJob) -> Result<Put, StorageError> {
-        Put::builder()
+        let mut row = Put::builder()
             .table_name(&self.table_name)
             .item(attributes::ID, string(&row_id(&job.job_id)))
             .item(attributes::STATUS, string(Status::Created.as_str()))
@@ -336,8 +375,11 @@ impl JobTable {
             .item(attributes::CREATED_AT, number(job.created_at))
             .item(attributes::TTL, number(job.expires_at))
             .condition_expression("attribute_not_exists(#id)")
-            .expression_attribute_names("#id", attributes::ID)
-            .build()
+            .expression_attribute_names("#id", attributes::ID);
+        if job.ownership == JobOwnership::Subject {
+            row = row.item(attributes::OWNER_SUBJECT_ID, string(&lock_id(&job.sub)));
+        }
+        row.build()
             .map_err(|error| failed("DynamoDB TransactWriteItems", &error))
     }
 
@@ -384,6 +426,15 @@ impl JobTable {
                 .map(|reason| reason.parse().map_err(|_| malformed(attributes::REASON)))
                 .transpose()?,
             attested_key_thumbprint: text(&row, attributes::DEVICE_KEY_THUMBPRINT)?.to_owned(),
+            owner_subject_id: row
+                .get(attributes::OWNER_SUBJECT_ID)
+                .map(|value| {
+                    value
+                        .as_s()
+                        .cloned()
+                        .map_err(|_| malformed(attributes::OWNER_SUBJECT_ID))
+                })
+                .transpose()?,
             host_ip: text(&row, attributes::HOST_IP)?
                 .parse()
                 .map_err(|_| malformed(attributes::HOST_IP))?,
@@ -668,9 +719,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::JobTable;
-    use di_migration_primitives::{JobId, Reason};
+    use di_migration_primitives::{EnclaveId, JobId, Reason};
+    use serde_json::json;
 
-    use crate::StorageError;
+    use crate::{
+        StorageError,
+        schema::{attributes, lock_id},
+    };
 
     const ID: &str = "3f0c5e2a-8a51-4c47-9d8e-0b9f3c1d2e4a";
 
@@ -712,14 +767,16 @@ mod tests {
     /// A `DynamoDB` stand-in that records each request body and answers with `status` and `body`.
     async fn fake(
         status: StatusCode,
-        body: &'static str,
+        body: impl Into<String>,
     ) -> (JobTable, Arc<Mutex<Vec<serde_json::Value>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorder = Arc::clone(&seen);
+        let body = body.into();
         let address = serve(Router::new().route(
             "/",
             post(move |request: String| {
                 let recorder = Arc::clone(&recorder);
+                let body = body.clone();
                 async move {
                     recorder
                         .lock()
@@ -734,6 +791,48 @@ mod tests {
             JobTable::new(dynamodb_client(&address), "jobs".to_owned()),
             seen,
         )
+    }
+
+    async fn read_job(owner: Option<serde_json::Value>) -> Result<super::JobRecord, StorageError> {
+        let mut item = json!({
+            "status": { "S": "created" },
+            "attested_key_thumbprint": { "S": "device-key" },
+            "host_ip": { "S": "127.0.0.1" },
+            "enclave_id": { "S": EnclaveId::from_commitment([7; 32]).as_str() },
+            "created_at": { "N": "100" },
+        });
+        if let Some(value) = owner {
+            item[attributes::OWNER_SUBJECT_ID] = value;
+        }
+        let (store, _) = fake(StatusCode::OK, json!({ "Item": item }).to_string()).await;
+        Ok(store.job_by_id(&id()).await?.expect("job"))
+    }
+
+    #[tokio::test]
+    async fn stored_job_ownership_requires_the_matching_mode_and_identity() {
+        let legacy = read_job(None).await.expect("legacy job");
+        assert!(legacy.owned_by_device("device-key"));
+        assert!(!legacy.owned_by_device("other-device"));
+        assert!(!legacy.owned_by_subject("sub"));
+
+        let job = read_job(Some(json!({"S": lock_id("sub")})))
+            .await
+            .expect("subject job");
+        assert!(job.owned_by_subject("sub"));
+        assert!(!job.owned_by_subject("other-sub"));
+        assert!(!job.owned_by_device("device-key"));
+    }
+
+    #[tokio::test]
+    async fn malformed_subject_ownership_never_falls_back_to_device_access() {
+        for owner in [json!({"N": "123"}), json!({"NULL": true})] {
+            assert_eq!(
+                read_job(Some(owner)).await,
+                Err(StorageError::Malformed {
+                    attribute: attributes::OWNER_SUBJECT_ID
+                })
+            );
+        }
     }
 
     #[tokio::test]

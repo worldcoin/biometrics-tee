@@ -477,6 +477,7 @@ mod tests {
         assert_eq!(writes.len(), 1, "one transaction: job row and lock");
         let job = &writes[0]["TransactItems"][0]["Put"]["Item"];
         assert_eq!(job["attested_key_thumbprint"]["S"], "device-key");
+        assert!(job.get("owner_subject_id").is_none());
         assert!(job.get("device_public_key").is_none());
         assert_eq!(job["host_ip"]["S"], "127.0.0.1");
         assert_eq!(job["enclave_id"]["S"], enclave_id().as_str());
@@ -675,7 +676,11 @@ mod tests {
     async fn a_second_init_for_a_running_or_foreign_job_is_in_progress() {
         let mut foreign = job_row("created", now(), &[]);
         foreign["attested_key_thumbprint"] = serde_json::json!({"S": "other-device"});
-        for current in [job_row("migrating", now(), &[]), foreign] {
+        for current in [
+            job_row("migrating", now(), &[]),
+            foreign,
+            subject_owned_job("created"),
+        ] {
             let replacements = Arc::new(Mutex::new(Vec::new()));
             let dynamodb = dynamodb_with_active_job(current, Arc::clone(&replacements)).await;
             let state = state(vec![host(0, 4).await], dynamodb).await;
@@ -967,6 +972,15 @@ mod tests {
             .as_secs()
     }
 
+    fn subject_owned_job(status: &str) -> serde_json::Value {
+        let owner = di_migration_storage::schema::lock_id("test-sub");
+        job_row(
+            status,
+            now(),
+            &[("owner_subject_id", serde_json::json!({"S": owner}))],
+        )
+    }
+
     /// A job row as `DynamoDB` returns it.
     fn job_row(
         status: &str,
@@ -1115,6 +1129,23 @@ mod tests {
             .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
         *request.body_mut() = Body::from(serde_json::json!({"job_id": JOB_ID}).to_string());
         request
+    }
+
+    #[tokio::test]
+    async fn v1_cannot_access_subject_owned_jobs_even_with_the_original_device_key() {
+        let host = "127.0.0.1:9".parse().unwrap();
+        for (request, status) in [
+            (migrations_request("POST", "device-key"), "created"),
+            (migrations_request("GET", "device-key"), "migrated"),
+            (acknowledgement_request("device-key"), "migrated"),
+        ] {
+            let (state, table) =
+                migration_state(Some(subject_owned_job(status)), StatusCode::OK, host).await;
+            let response = routes::router(state).oneshot(request).await.unwrap();
+
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(table.lock().unwrap().writes.is_empty());
+        }
     }
 
     #[tokio::test]

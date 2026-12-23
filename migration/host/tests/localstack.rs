@@ -31,7 +31,7 @@ use di_migration_host::{
     store::{BlobStore, DynamoJobStore, JobStore, S3BlobStore, StoreError},
 };
 use di_migration_primitives::{JobId, Reason, host_api::JobRequest};
-use di_migration_storage::{JobTable, NewJob, PcpBucket, schema::pcp_key};
+use di_migration_storage::{JobOwnership, JobTable, NewJob, PcpBucket, schema::pcp_key};
 use tower::ServiceExt;
 
 const PUBLIC_KEY: [u8; 32] = [7; 32];
@@ -154,6 +154,7 @@ async fn a_dispatched_job_is_migrated_end_to_end() {
         job_id: job_id.clone(),
         sub: "sub".to_owned(),
         attested_key_thumbprint: "device-key".to_owned(),
+        ownership: JobOwnership::Device,
         host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         enclave_id: enclave::enclave_id(&PUBLIC_KEY),
         created_at: now,
