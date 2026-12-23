@@ -14,7 +14,9 @@ launcher at startup through `ENCLAVE_APPLICATION_CONFIG`.
 ```
 
 The launcher transfers this JSON with the worker bundle. The enclave requires exactly these four
-fields and validates them before launching the worker or acknowledging readiness. Both KMS values
+fields, plus an optional `POOL_SIZE` (number of sandboxed workers, 2 to 64, default 2), and
+validates them before launching the workers or acknowledging readiness. Each worker serves one
+migration and is then replaced. Both KMS values
 must be concrete `key/` ARNs (including multi-region `mrk-` IDs); mutable aliases are rejected.
 The issuer must be a nonidentity BabyJubJub subgroup point with canonical decimal coordinates.
 Configuration stays fixed for the life of that boot. Changing it requires a restart, without a rebuild.

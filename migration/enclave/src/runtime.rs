@@ -6,19 +6,20 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow};
 use di_migration_enclave::{
     attestation::{self, NsmAttestor},
     kms::{KeyWrapper, ManifestSigner},
     rng, server,
     startup_config::StartupConfig,
     state::EnclaveState,
-    worker::SandboxWorker,
+    worker::{SandboxWorker, WORKER_REQUEST_TIMEOUT, WORKER_STARTUP_TIMEOUT},
 };
 use di_migration_enclave_primitives::{MAX_MIGRATION_DIAGNOSTIC_BYTES, PONTIFEX_PORT};
 use pontifex::SecureModule;
 use tabernaculum::{
-    ConnectionConfig, ConnectionError, Limits, Policy, SandboxConfig, Worker, WorkerOutput,
+    ConnectionConfig, Launcher, Limits, OneShotPool, PoolConfig, PoolError, RestartPolicy,
+    SandboxConfig, SeccompPolicy, WorkerOutput,
     bundle::{
         BootstrapConfig,
         enclave::{self, Bootstrap},
@@ -29,10 +30,18 @@ use tracing_subscriber::EnvFilter;
 /// Worker's virtual address-space limit: 8 GiB.
 const WORKER_ADDRESS_SPACE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-/// The reviewed default seccomp policy, unchanged.
-static SANDBOX_POLICY: LazyLock<Policy> = LazyLock::new(Policy::default_worker);
+/// Long enough that two slots hanging at startup exceed the default five failures, so a wedged
+/// pool exits the enclave instead of reporting healthy.
+const RESTART_WINDOW: Duration = Duration::from_secs(420);
+const _: () = assert!(
+    RESTART_WINDOW.as_secs() >= 3 * (WORKER_STARTUP_TIMEOUT.as_secs() + 20),
+    "restart window must fit three startup timeouts per slot"
+);
 
-/// Receives and launches the worker while the process is single-threaded, then serves.
+/// The reviewed default seccomp policy, unchanged.
+static SANDBOX_POLICY: LazyLock<SeccompPolicy> = LazyLock::new(SeccompPolicy::default_worker);
+
+/// Receives the worker and forks its launcher while the process is single-threaded, then serves.
 pub(super) fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
@@ -56,7 +65,7 @@ pub(super) fn run() -> anyhow::Result<()> {
     tracing::info!(worker_sha384 = %runtime.sha384, "worker executable provisioned");
     let pipeline_version = runtime.sha384.clone();
     let output = worker_output().context("failed to read the boot measurements")?;
-    let (worker, ready) = Worker::spawn(
+    let launcher = Launcher::fork(
         &runtime.binary,
         SandboxConfig {
             root: runtime.root.path(),
@@ -68,30 +77,35 @@ pub(super) fn run() -> anyhow::Result<()> {
             output,
         },
         ConnectionConfig {
-            // Leave time inside the host's default five-minute request budget for PCP assembly.
-            request_timeout: Duration::from_secs(240),
+            startup_timeout: WORKER_STARTUP_TIMEOUT,
+            request_timeout: WORKER_REQUEST_TIMEOUT,
             max_request_bytes: di_worker_protocol::framing::MAX_FRAME_BYTES,
             // Allow a maximum-size report plus the existing biometric result budget.
             max_response_bytes: MAX_MIGRATION_DIAGNOSTIC_BYTES + 1024 * 1024,
             ..ConnectionConfig::default()
         },
-        worker_failed,
     )
-    .context("sandboxed worker launch failed")?;
-    if !di_worker_protocol::protobuf::decode_ready(&ready) {
-        bail!("worker announced an unsupported protocol version");
-    }
-    worker.check_alive();
+    .context("sandboxed worker launcher failed to start")?;
+    let pool_config = PoolConfig {
+        size: config.pool_size,
+        ready: di_worker_protocol::protobuf::decode_ready,
+        restart: RestartPolicy {
+            window: RESTART_WINDOW,
+            ..RestartPolicy::default()
+        },
+        ..PoolConfig::default()
+    };
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("failed to start enclave executor")?
-        .block_on(serve(
-            boot,
-            SandboxWorker::new(worker, pipeline_version),
-            config,
-        ))
+        .block_on(async {
+            let pool = OneShotPool::start(launcher, pool_config, pool_failed)
+                .await
+                .context("sandboxed worker pool failed to start")?;
+            serve(boot, SandboxWorker::new(pool, pipeline_version), config).await
+        })
 }
 
 /// Worker output can carry biometric diagnostics, so only a debug enclave exposes it.
@@ -110,9 +124,10 @@ fn worker_output() -> anyhow::Result<WorkerOutput> {
     Ok(WorkerOutput::Inherit)
 }
 
-/// A dead worker cannot be replaced within a boot; init tears the enclave down on exit.
-fn worker_failed(error: ConnectionError) -> ! {
-    tracing::error!(dependency = "worker", %error, "terminal worker failure; exiting enclave");
+/// A crash-looping pool or a dead launcher cannot recover within a boot; init tears the
+/// enclave down on exit.
+fn pool_failed(error: PoolError) -> ! {
+    tracing::error!(dependency = "worker", %error, "terminal worker pool failure; exiting enclave");
     std::process::exit(1)
 }
 
@@ -155,8 +170,7 @@ async fn serve(
         ),
     );
 
-    state.check_worker();
-    // The verified runtime root must outlive the worker, which the server owns.
+    // The verified runtime root must outlive the workers, which the server owns.
     let _runtime = boot
         .acknowledge()
         .context("failed to acknowledge worker startup")?;
